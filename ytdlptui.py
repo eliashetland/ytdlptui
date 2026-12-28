@@ -1,901 +1,1111 @@
 #!/usr/bin/env python3
-"""A small arrow-key terminal UI for yt-dlp."""
+"""A step-by-step terminal UI for yt-dlp with a download queue."""
 
-import json
+import curses
+import locale
 import os
-import re
-import shlex
+import queue as events
 import shutil
-import subprocess
+import signal
 import sys
-from datetime import date
+import threading
+import time
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
 
-import questionary
-import yt_dlp
-from questionary import Choice
+import engine
+import jobs
+import screen
+from screen import Prompt
 
-VIDEO_FORMATS = {
-    "mp4": "plays on almost everything",
-    "mkv": "holds anything, best for VLC",
-    "webm": "for the web",
-    "mov": "for Apple editing apps",
-}
-AUDIO_FORMATS = {
-    "mp3": "plays on everything",
-    "m4a": "better sound per MB, good for Apple devices",
-    "opus": "best sound per MB, fewer players",
-    "flac": "lossless, large files",
-    "wav": "uncompressed, very large files",
-}
-LOSSLESS = {"flac", "wav"}
-RESOLUTIONS = {2160: "4K", 1440: "2K", 1080: "Full HD", 720: "HD", 480: "small"}
-NO_COVER_ART = {"webm", "wav"}
-BROWSERS = ["chrome", "firefox", "safari", "edge", "brave"]
-DEFAULT_DIR = Path.home() / "Downloads"
+CREATE, EXTRAS, CURRENT, UPNEXT, FINISHED = range(5)
 
-if sys.platform == "win32":
-    CONFIG_DIR = Path(os.environ.get("APPDATA") or Path.home()) / "ytdlptui"
-else:
-    CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ytdlptui"
-SETTINGS_FILE = CONFIG_DIR / "settings.json"
+HELP = """\
+HOW IT WORKS
+1. In "Create download", paste a link or type words to search YouTube.
+2. Answer the questions. Your answers from last time are highlighted.
+3. Choose "Add to download queue". It starts at once, or waits its turn.
+4. Make the next one while it downloads.
 
-HELP = """
-How it works
-  1. Paste a link to a video, song or playlist. YouTube and many other sites work.
-     No link? Type a few words to search YouTube.
-  2. Answer the questions. Arrow keys move, Enter picks. The highlighted answer
-     is a sensible default, and your choices are remembered for next time.
-  3. Check the summary and start.
+"Extra options" holds things you may or may not need. Set them before you add
+the download to the queue.
 
-Good to know
-  Video or audio    Audio only keeps the sound, for music and podcasts.
-  Resolution        Higher looks sharper and takes more space. 1080p suits most.
-  Subtitles         Stored inside the video; turn them on in your video player.
-  Sponsor removal   Cuts paid promotions from YouTube videos, using timestamps
-                    that viewers submit to SponsorBlock.
-  Existing files    A file with the same name is not downloaded again.
-  Ctrl-C            Goes back to the start. At the start, it quits.
+KEYS
+Tab, Shift-Tab   next / previous pane      1-5    jump to a pane
+↑↓ or j k        move                      Enter  choose
+Space            tick                      a      tick all / none
+Esc              back one step, or close a popup
+x                cancel the current download (in "Downloading")
+x or Delete      remove from the queue (in "Up next")
+J / K            move later / earlier (in "Up next")
+Enter            open the file or folder, retry, log (in "Finished")
+e                see why a download failed (in "Finished")
+c                clear the finished list (in "Finished")
+u  update yt-dlp     r  forget my defaults     ?  help     q  quit
+Ctrl-Q or Ctrl-C quits from anywhere, also while typing.
+
+GOOD TO KNOW
+Audio only keeps the sound, for music and podcasts.
+Higher resolution is sharper and bigger. 1080p suits most.
+Subtitles are stored inside the video; turn them on in your video player.
+Sponsor removal cuts paid promotions, using times that viewers submit.
+Nothing is overwritten: a taken name gets (2), (3) and so on.
+Quitting stops the current download and forgets the queue. It also deletes
+half-finished files. "Try again" can continue them only before you quit.
 """
 
-
-class Cancelled(Exception):
-    pass
-
-
-# --- Prompts -----------------------------------------------------------------
-
-
-def ask(question):
-    """Run a prompt; Ctrl-C returns None, which we turn into Cancelled."""
-    answer = question.ask()
-    if answer is None:
-        raise Cancelled
-    return answer
+TOGGLES = ("cover", "chapters", "sponsors", "archive")
+EXPLANATIONS = {
+    "chapters": "Also saves each chapter separately, e.g. songs.",
+    "archive": "Skips what you got before with this on.",
+    "subtitles": "Stored in the video. Turn them on in your player.",
+    "cover": "The thumbnail becomes the file's cover picture.",
+    "sponsors": "Cuts paid promotions out of YouTube videos.",
+    "clip": "Only download a part, from one time to another.",
+    "browser": "For videos that require you to be signed in.",
+}
 
 
-def select(message, choices, default=None):
-    """A menu. A default that isn't among the choices is ignored."""
-    values = [c.value if isinstance(c, Choice) else c for c in choices]
-    if default not in values:
-        default = None
-    return ask(questionary.select(message, choices=choices, default=default))
+class App:
+    def __init__(self, win):
+        self.win = win
+        self.prefs = engine.load_settings()
+        self.queue = jobs.Queue()
+        self.events = events.Queue()  # Results from background threads.
+        self.focus = CREATE
+        self.cursors = {EXTRAS: 0, UPNEXT: 0, FINISHED: 0}
+        self.popup = None
+        self.message, self.message_style, self.message_until = "", "normal", 0
+        self.browser = None
+        self.lookups = 0
+        self.seen_links = set()
+        self.quitting = False
+        self.frame = 0
+        self.size = None
+        self.restart()
 
+    def say(self, text, style="normal", seconds=8):
+        self.message, self.message_style = text, style
+        self.message_until = time.time() + seconds
 
-# --- Settings ----------------------------------------------------------------
+    def background(self, work, then):
+        """Run work() in a thread, then then(result) on the screen's thread."""
 
+        def run():
+            result = work()
+            self.events.put(lambda: then(result))
 
-def load_settings():
-    try:
-        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+        threading.Thread(target=run, daemon=True).start()
 
+    # --- The current draft ---------------------------------------------------
 
-def save_settings(settings):
-    try:
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        SETTINGS_FILE.write_text(json.dumps(settings, indent=2), encoding="utf-8")
-    except OSError:
-        pass  # Remembering choices is only a convenience.
+    def restart(self):
+        """Begin a new download."""
+        self.lookups += 1
+        self.url, self.info, self.results, self.pending_url = None, None, [], None
+        self.items, self.clip = "", None
+        self.stack, self.answers = [], {}
+        self.goto("link")
 
+    @property
+    def is_playlist(self):
+        return bool(self.info) and self.info.get("_type") == "playlist"
 
-# --- Folders -----------------------------------------------------------------
+    @property
+    def video(self):
+        return None if self.is_playlist else self.info
 
-MAC_PICKER = """on run argv
-    activate
-    set startDir to POSIX file (item 1 of argv)
-    POSIX path of (choose folder with prompt "Save downloads to" default location startDir)
-end run"""
+    def offered_heights(self):
+        heights = engine.available_heights(self.video) if self.video else []
+        return heights, [h for h in engine.RESOLUTIONS if not heights or h <= heights[0]]
 
-# The hidden always-on-top form keeps the dialog from opening behind the terminal.
-WINDOWS_PICKER = """
-Add-Type -AssemblyName System.Windows.Forms
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
-$owner = New-Object System.Windows.Forms.Form -Property @{TopMost = $true}
-$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-$dialog.Description = 'Save downloads to'
-if ($dialog.ShowDialog($owner) -eq 'OK') { $dialog.SelectedPath }
-"""
+    def subtitle_options(self):
+        choices = engine.subtitle_choices(self.video)
+        wanted = self.prefs.get("subtitles")
+        if self.video is None and wanted not in (None, "none", "en.*", "all"):
+            choices.append((wanted, (wanted, True)))
+        return choices
 
+    def kind_and_format(self):
+        kind = self.prefs.get("kind", "video")
+        return kind, self.prefs.get(f"{kind}_format", "mp4" if kind == "video" else "mp3")
 
-def pick_folder(start):
-    """Open the system folder dialog. None if cancelled or there is no dialog."""
-    if sys.platform == "darwin":
-        command = ["osascript", "-e", MAC_PICKER, str(start)]
-    elif sys.platform == "win32":
-        command = ["powershell", "-NoProfile", "-STA", "-Command", WINDOWS_PICKER]
-    elif shutil.which("zenity"):
-        command = ["zenity", "--file-selection", "--directory", f"--filename={start}/"]
-    elif shutil.which("kdialog"):
-        command = ["kdialog", "--getexistingdirectory", str(start)]
-    else:
-        return None
-    try:
-        result = subprocess.run(command, capture_output=True, encoding="utf-8")
-    except OSError:
-        return None
-    chosen = result.stdout.strip()
-    return Path(chosen) if result.returncode == 0 and chosen else None
+    def default_resolution(self):
+        heights, offered = self.offered_heights()
+        wanted = self.prefs.get("resolution", "1080")
+        if heights and heights[0] < 480:
+            return "best"
+        if wanted != "best" and offered and int(wanted) > offered[0]:
+            return str(offered[0])
+        return wanted
 
-
-def ask_folder(last):
-    while True:
-        choices = [Choice(f"Downloads ({DEFAULT_DIR})", "default")]
-        if last and last != DEFAULT_DIR:
-            choices.insert(0, Choice(f"Same as last time ({last})", "last"))
-        choices += [Choice("Pick in file explorer...", "pick"), Choice("Type a path", "type")]
-        how = select("Save to", choices)
-        if how == "default":
-            return DEFAULT_DIR
-        if how == "last":
-            return last
-        if how == "type":
-            typed = ask(
-                questionary.path("Path", default=str(DEFAULT_DIR), only_directories=True)
-            )
-            return Path(typed).expanduser()
-        folder = pick_folder(DEFAULT_DIR if DEFAULT_DIR.is_dir() else Path.home())
-        if folder:
-            print(f"Selected {folder}")
-            return folder
-        print("No folder picked.")
-
-
-def open_folder(folder):
-    try:
-        if sys.platform == "win32":
-            os.startfile(folder)
-        else:
-            opener = "open" if sys.platform == "darwin" else "xdg-open"
-            subprocess.run([opener, str(folder)], check=True, capture_output=True)
-    except (OSError, subprocess.CalledProcessError):
-        print(f"Could not open it. The files are in {folder}")
-
-
-# --- Finding something to download -------------------------------------------
-
-
-def clipboard_link():
-    """The link on the clipboard, or an empty string."""
-    if sys.platform == "darwin":
-        command = ["pbpaste"]
-    elif sys.platform == "win32":
-        command = ["powershell", "-NoProfile", "-Command", "Get-Clipboard"]
-    elif shutil.which("wl-paste"):
-        command = ["wl-paste", "--no-newline"]
-    else:
-        command = ["xclip", "-selection", "clipboard", "-o"]
-    try:
-        result = subprocess.run(
-            command, capture_output=True, encoding="utf-8", errors="replace", timeout=3
-        )
-    except (OSError, subprocess.TimeoutExpired):
+    def unavailable(self, key):
+        """Why an extra can't be used right now, or an empty string."""
+        kind, fmt = self.kind_and_format()
+        if key == "subtitles" and kind == "audio":
+            return "video only"
+        if key == "chapters":
+            if self.clip:
+                return "not with a part"
+            if self.video and not self.video.get("chapters"):
+                return "this video has none"
+        if key == "cover" and fmt in engine.NO_COVER_ART:
+            return f"not possible in {fmt}"
+        if key == "sponsors":
+            if self.clip:
+                return "not with a part"
+            if self.info and "youtu" not in (self.info.get("extractor") or "").lower():
+                return "YouTube only"
+        if key == "clip":
+            if not self.video:
+                return "pick one video first"
+            if self.video.get("is_live"):
+                return "not for live streams"
         return ""
-    text = result.stdout.strip()
-    return text if re.fullmatch(r"https?://\S+", text) else ""
 
+    def chosen_subtitles(self):
+        wanted = self.prefs.get("subtitles")
+        return next((v for _, v in self.subtitle_options() if v[0] == wanted), None)
 
-def as_url(text):
-    """The text as a URL, or None if it looks like search words."""
-    if re.match(r"(https?://|ytsearch)", text, re.I):
-        return text
-    if re.fullmatch(r"(www\.)?[\w-]+(\.[\w-]+)*\.[a-z]{2,}/\S*|www\.\S+", text, re.I):
-        return f"https://{text}"
-    return None
+    def is_on(self, key):
+        return key in self.prefs.get("extras", [])
 
-
-def is_video_in_playlist(url):
-    parsed = urlparse(url)
-    query = parse_qs(parsed.query)
-    return "list" in query and ("v" in query or parsed.netloc == "youtu.be")
-
-
-def clock(seconds):
-    if not seconds:
-        return ""
-    minutes, secs = divmod(int(seconds), 60)
-    hours, minutes = divmod(minutes, 60)
-    return f"{hours}:{minutes:02}:{secs:02}" if hours else f"{minutes}:{secs:02}"
-
-
-def describe(entry):
-    title = entry.get("title")
-    if not title and entry.get("ie_key") == "Youtube":
-        title = "(private or unavailable video)"
-    title = title or entry.get("url") or "Untitled"
-    details = [entry.get("channel") or entry.get("uploader"), clock(entry.get("duration"))]
-    details = ", ".join(d for d in details if d)
-    return f"{title}  ({details})" if details else title
-
-
-class Downloader(yt_dlp.YoutubeDL):
-    """YoutubeDL that also remembers its error messages, so we can explain them."""
-
-    def __init__(self, params):
-        self.errors = []
-        super().__init__(params)
-
-    def trouble(self, message=None, *args, **kwargs):
-        if message:
-            self.errors.append(message)
-        return super().trouble(message, *args, **kwargs)
-
-
-def fetch_info(url, one_video, browser):
-    """Look up what a URL points to without downloading it. Returns (info, errors)."""
-    args = ["--ignore-config", "--flat-playlist", "--quiet", "--no-warnings"]
-    if one_video:
-        args.append("--no-playlist")
-    if browser:
-        args += ["--cookies-from-browser", browser]
-    params = yt_dlp.parse_options(args).ydl_opts
-    params["ignoreerrors"] = False
-    errors = []
-    try:
-        with Downloader(params) as ydl:
-            errors = ydl.errors
-            return ydl.extract_info(url, download=False), errors
-    except Exception as error:  # Extractors and cookie loading raise many types.
-        return None, errors or [str(error)]
-
-
-def search(words):
-    """Search YouTube and let the user pick a result. None to go back."""
-    print("Searching YouTube...")
-    info, errors = fetch_info(f"ytsearch10:{words}", False, None)
-    if info is None:
-        explain(errors)
-        return None
-    results = [e for e in info.get("entries") or [] if e.get("url")]
-    if not results:
-        print("Nothing found. Try other words.")
-        return None
-    choices = [Choice(describe(e), e["url"]) for e in results]
-    choices.append(Choice("None of these, go back", ""))
-    return select("Which one?", choices) or None
-
-
-# --- Questions about how to download -----------------------------------------
-
-
-def available_heights(info):
-    """Resolutions this video is offered in (the shorter side), highest first."""
-    heights = set()
-    for f in info.get("formats") or []:
-        if f.get("vcodec") != "none" and f.get("height"):
-            heights.add(min(f["height"], f.get("width") or f["height"]))
-    return sorted(heights, reverse=True)
-
-
-def rough_size(info, height):
-    """Approximate download size for a resolution, or an empty string."""
-
-    def size(f):
-        return f.get("filesize") or f.get("filesize_approx") or 0
-
-    formats = info.get("formats") or []
-    video = [
-        size(f)
-        for f in formats
-        if f.get("vcodec") != "none"
-        and f.get("height")
-        and min(f["height"], f.get("width") or f["height"]) == height
-    ]
-    audio = [
-        size(f) for f in formats if f.get("vcodec") == "none" and f.get("acodec") != "none"
-    ]
-    total = max(video, default=0)
-    if not total:
-        return ""
-    total += max(audio, default=0)
-    return f"about {total / 1e9:.1f} GB" if total >= 1e9 else f"about {total / 1e6:.0f} MB"
-
-
-def ask_resolution(info, last):
-    """Return (answer, what to remember). None keeps the previous default."""
-    heights = available_heights(info) if info else []
-    offered = [h for h in RESOLUTIONS if not heights or h <= heights[0]]
-    if heights and heights[0] < 480:
-        return "best", None
-    choices = [Choice("Best available", "best")]
-    for h in offered:
-        size = rough_size(info, h) if h in heights else ""
-        label = f"{h}p  {RESOLUTIONS[h]}" + (f", {size}" if size else "")
-        choices.append(Choice(label, str(h)))
-    wanted = last or "1080"
-    if wanted != "best" and offered and int(wanted) > offered[0]:
-        wanted = str(offered[0])
-    picked = select("Max resolution", choices, wanted)
-    # Accepting a default lowered to fit this video isn't a new preference.
-    lowered = last and wanted != last and picked == wanted
-    return picked, None if lowered else picked
-
-
-def ask_subtitles(info, last):
-    """Return (answer, what to remember). None keeps the previous default.
-
-    The answer is (language, is_automatic), or None for no subtitles.
-    """
-    choices = [Choice("No subtitles", "none")]
-    if info:
-        written = {
-            lang: tracks
-            for lang, tracks in (info.get("subtitles") or {}).items()
-            if lang != "live_chat"
+    def options(self):
+        """What would be downloaded now."""
+        kind, fmt = self.kind_and_format()
+        quality, subtitles = None, None
+        if kind == "video":
+            quality = self.default_resolution()
+            subtitles = self.chosen_subtitles()
+        elif fmt not in engine.LOSSLESS:
+            quality = self.prefs.get("audio_quality", "0")
+        extras = {
+            key for key in TOGGLES
+            if self.is_on(key) and not self.unavailable(key)
         }
-        automatic = info.get("automatic_captions") or {}
-        for lang, tracks in sorted(written.items(), key=lambda i: (i[0][:2] != "en", i[0])):
-            name = next((t["name"] for t in tracks if t.get("name")), lang)
-            choices.append(Choice(f"{name} [{lang}]", (lang, False)))
-        # YouTube offers machine translations into 100+ languages; keep it short.
-        spoken = info.get("language")
-        for lang in dict.fromkeys([spoken and f"{spoken}-orig", spoken, "en"]):
-            if lang and lang in automatic and lang not in written:
-                name = next((t["name"] for t in automatic[lang] if t.get("name")), lang)
-                choices.append(Choice(f"{name} [{lang}], auto-generated", (lang, True)))
-        if len(choices) == 1:
-            return None, None
-    else:
-        choices += [
-            Choice("English, where available", ("en.*", True)),
-            Choice("Another language...", "other"),
-        ]
+        return {
+            "playlist": self.is_playlist,
+            "items": self.items,
+            "kind": kind,
+            "format": fmt,
+            "quality": quality,
+            "subtitles": subtitles,
+            "extras": extras,
+            "clip": self.clip,
+            "folder": Path(self.prefs.get("folder") or engine.DEFAULT_DIR),
+        }
 
-    # Values are tuples, so match the remembered language by hand.
-    default = next(
-        (c.value for c in choices if isinstance(c.value, (tuple, list)) and c.value[0] == last),
-        "none",
-    )
-    picked = select("Subtitles", choices, default)
-    if picked == "other":
-        code = ask(questionary.text("Language code (e.g. es, fr, de, no)")).strip()
-        return ((f"{code}.*", True), f"{code}.*") if code else (None, None)
-    if picked != "none":
-        return tuple(picked), picked[0]
-    # "No subtitles" only counts if the remembered language was on offer.
-    return None, "none" if not last or last == "none" or default != "none" else None
+    def set_default(self, **values):
+        """Remember something the user explicitly picked."""
+        self.prefs.update(values)
+        engine.save_settings(self.prefs)
 
+    # --- Steps ---------------------------------------------------------------
 
-def parse_time(text):
-    """'90', '1:30' or '1:02:03' as seconds. None if it isn't a time."""
-    if not re.fullmatch(r"(\d+:){0,2}\d+", text):
-        return None
-    seconds = 0
-    for part in text.split(":"):
-        seconds = seconds * 60 + int(part)
-    return seconds
+    def goto(self, name):
+        self.stack.append(name)
+        self.prompt = getattr(self, f"step_{name}")()
 
+    def back(self):
+        if self.prompt.kind == "loading":
+            self.lookups += 1  # Ignore the answer when it arrives.
+        elif len(self.stack) > 1:
+            self.stack.pop()
+        self.answers.pop(self.stack[-1], None)
+        self.prompt = getattr(self, f"step_{self.stack[-1]}")()
 
-def ask_time(message, fallback, limit):
-    def check(text):
-        text = text.strip()
+    def answer(self, label, next_step):
+        self.answers[self.stack[-1]] = label
+        self.goto(next_step)
+
+    def step_link(self):
+        link = engine.clipboard_link()
+        if link in self.seen_links:
+            link = ""
+        note = "Found this link on your clipboard. Enter uses it." if link else ""
+        return Prompt("text", "Paste a link, or type words to search", self.got_link,
+                      value=link, note=note, placeholder="link or search words")
+
+    def got_link(self, text):
         if not text:
-            return True
-        seconds = parse_time(text)
-        if seconds is None:
-            return "Write it like 90, 1:30 or 1:02:03"
-        if limit and seconds > limit:
-            return f"The video is only {clock(limit)} long"
-        return True
-
-    text = ask(questionary.text(message, validate=check)).strip()
-    return parse_time(text) if text else fallback
-
-
-def ask_clip(info):
-    """Return (start, end) in seconds; end is None for 'to the end'."""
-    duration = info.get("duration")
-    while True:
-        start = ask_time("Start at (Enter = beginning)", 0, duration)
-        end = ask_time("End at (Enter = end)", None, duration)
-        if end is None or end > start:
-            return start, end
-        print("The end must be after the start.")
-
-
-def ask_playlist_items(entries):
-    """Return '' for everything, or a yt-dlp item list such as '1,4,5'."""
-    how = select(
-        f"Which of the {len(entries)} items?",
-        [Choice("All of them", "all"), Choice("Let me tick the ones I want", "pick")],
-    )
-    if how == "all":
-        return ""
-    choices = [Choice(f"{n:>3}. {describe(e)}", n) for n, e in enumerate(entries, 1) if e]
-    picked = ask(
-        questionary.checkbox(
-            "Items (Space ticks, a ticks all, Enter confirms)",
-            choices=choices,
-            validate=lambda chosen: True if chosen else "Tick at least one",
-        )
-    )
-    return ",".join(map(str, picked))
-
-
-def ask_extras(info, opts, last):
-    single = info is not None
-    youtube = opts["youtube"]
-    choices = []
-    if opts["format"] not in NO_COVER_ART:
-        choices.append(Choice("Add cover art (thumbnail inside the file)", "cover"))
-    if youtube:
-        choices.append(Choice("Cut out sponsor segments", "sponsors"))
-    if single and not info.get("is_live"):
-        choices.append(Choice("Only download part of it", "clip"))
-    if not choices:
-        return set(), last
-    offered = {choice.value for choice in choices}
-    for choice in choices:
-        choice.checked = choice.value in last
-    picked = set(
-        ask(questionary.checkbox("Extras (Space ticks, Enter continues)", choices=choices))
-    )
-    # Clipping is a one-off, never preselect it. Hidden choices stay as they were.
-    keep = sorted((picked - {"clip"}) | (set(last) - offered))
-    if {"clip", "sponsors"} <= picked:
-        # Sponsor timestamps refer to the whole video, so they'd cut a clip wrongly.
-        print("Sponsor removal is skipped when you only download part of a video.")
-        picked.remove("sponsors")
-    return picked, keep
-
-
-def ask_options(info, settings):
-    """Ask how to download. info is the looked-up page.
-
-    opts["remember"] holds the new defaults. Questions that weren't asked, or
-    couldn't offer the previous default, are left out so it survives.
-    """
-    entries = list(info.get("entries") or [])
-    is_playlist = info.get("_type") == "playlist"
-    single = None if is_playlist else info
-    opts = {
-        "playlist": is_playlist,
-        "items": ask_playlist_items(entries) if len(entries) > 1 else "",
-        "youtube": "youtu" in (info.get("extractor") or "").lower(),
-        "subtitles": None,
-        "clip": None,
-    }
-
-    kind = select(
-        "Type",
-        [Choice("Video", "video"), Choice("Audio only (music, podcasts)", "audio")],
-        settings.get("kind", "video"),
-    )
-    opts["kind"] = kind
-    defaults = opts["remember"] = {"kind": kind}
-    formats = VIDEO_FORMATS if kind == "video" else AUDIO_FORMATS
-    opts["format"] = select(
-        "File format",
-        [Choice(f"{name:<5} {text}", name) for name, text in formats.items()],
-        settings.get(f"{kind}_format", "mp4" if kind == "video" else "mp3"),
-    )
-
-    defaults[f"{kind}_format"] = opts["format"]
-
-    opts["quality"] = None
-    if kind == "video":
-        opts["quality"], resolution = ask_resolution(single, settings.get("resolution"))
-        opts["subtitles"], language = ask_subtitles(single, settings.get("subtitles"))
-        if resolution:
-            defaults["resolution"] = resolution
-        if language:
-            defaults["subtitles"] = language
-    elif opts["format"] not in LOSSLESS:
-        opts["quality"] = select(
-            "Audio quality",
-            [Choice("Best (recommended)", "0")]
-            + [Choice(f"{k} kbps", k) for k in ("320", "192", "128")],
-            settings.get("audio_quality", "0"),
-        )
-        defaults["audio_quality"] = opts["quality"]
-
-    opts["extras"], defaults["extras"] = ask_extras(single, opts, settings.get("extras", []))
-    if "clip" in opts["extras"]:
-        opts["clip"] = ask_clip(info)
-
-    last = settings.get("folder")
-    opts["folder"] = ask_folder(Path(last) if last else None)
-    defaults["folder"] = str(opts["folder"])
-    return opts
-
-
-def remember(settings, opts):
-    settings.update(opts["remember"])
-    save_settings(settings)
-
-
-# --- Downloading -------------------------------------------------------------
-
-
-def build_args(opts, browser=None):
-    """The answers as yt-dlp command-line arguments, without the URL."""
-    # Titles are cut off (in bytes) so long ones don't exceed Windows' path limit.
-    if opts["playlist"]:
-        template = (
-            "%(playlist_title,title).80B/"
-            "%(playlist_index|1)03d - %(title).100B [%(id)s]"
-        )
-    else:
-        template = "%(title).150B [%(id)s]"
-    if opts["clip"]:
-        # Without this, a clip would count as "already downloaded".
-        start, end = opts["clip"]
-        template += f" (clip {start}-{'end' if end is None else end}s)"
-
-    args = ["--paths", str(opts["folder"]), "--output", f"{template}.%(ext)s"]
-    args.append("--yes-playlist" if opts["playlist"] else "--no-playlist")
-    if opts["items"]:
-        args += ["--playlist-items", opts["items"]]
-    if browser:
-        args += ["--cookies-from-browser", browser]
-
-    fmt, quality = opts["format"], opts["quality"]
-    if opts["kind"] == "audio":
-        args += ["--format", "bestaudio/best", "--extract-audio", "--audio-format", fmt]
-        if quality is not None:
-            args += ["--audio-quality", quality if quality == "0" else f"{quality}K"]
-    else:
-        res = "res" if quality == "best" else f"res:{quality}"
-        # Prefer streams that already fit the container, to avoid re-encoding.
-        preferred = {
-            "mp4": ["vcodec:h264", "acodec:aac"],
-            "mov": ["vcodec:h264", "acodec:aac"],
-            "webm": ["vcodec:vp9", "acodec:opus"],
-            "mkv": [],
-        }[fmt]
-        args += ["--format", "bestvideo*+bestaudio/best"]
-        args += ["--format-sort", ",".join([res, *preferred])]
-        # webm only accepts some codecs: merge into mkv otherwise, then convert.
-        args += ["--merge-output-format", "webm/mkv" if fmt == "webm" else fmt]
-        args += ["--recode-video", fmt]
-
-    if opts["subtitles"]:
-        lang, automatic = opts["subtitles"]
-        args += ["--embed-subs", "--sub-langs", lang]
-        if automatic:
-            args.append("--write-auto-subs")
-            if lang.endswith(".*"):
-                args.append("--write-subs")
-        if fmt == "webm":
-            args += ["--sub-format", "vtt/best"]
-
-    args.append("--embed-metadata")
-    if "cover" in opts["extras"]:
-        args.append("--embed-thumbnail")
-    if "sponsors" in opts["extras"]:
-        args += ["--sponsorblock-remove", "sponsor,selfpromo,interaction"]
-    if opts["clip"]:
-        start, end = opts["clip"]
-        args += ["--download-sections", f"*{start}-{'inf' if end is None else end}"]
-        args.append("--force-keyframes-at-cuts")
-    return args
-
-
-def command_line(url, args):
-    command = ["yt-dlp", *args, url]
-    if sys.platform == "win32":
-        return subprocess.list2cmdline(command)
-    return shlex.join(command)
-
-
-def download(url, opts, browser):
-    """Return (succeeded, finished files, error messages)."""
-    files, errors = [], []
-    try:
-        opts["folder"].mkdir(parents=True, exist_ok=True)
-        args = ["--ignore-config", *build_args(opts, browser)]
-        params = yt_dlp.parse_options(args).ydl_opts
-        # Keep going if one playlist entry is private, removed, etc.
-        params["ignoreerrors"] = "only_download" if opts["playlist"] else False
-        with Downloader(params) as ydl:
-            errors = ydl.errors
-            ydl.add_post_hook(files.append)
-            succeeded = ydl.download([url]) == 0
-    except yt_dlp.utils.DownloadError:
-        succeeded = False  # yt-dlp has already printed the reason
-    except Exception as error:  # e.g. unwritable folder, unreadable cookies
-        print(f"ERROR: {error}")
-        errors.append(str(error))
-        succeeded = False
-    return succeeded, files, errors
-
-
-# --- Explaining problems -----------------------------------------------------
-
-# (pattern, explanation, what might fix it)
-PROBLEMS = [
-    (r"confirm your age|age.restricted", "This video is age-restricted. You need to be signed in.", "cookies"),
-    (r"not a bot|HTTP Error 429|Too Many Requests", "The site is limiting you. Wait a while, or use your browser's sign-in.", "cookies"),
-    (r"Private video|members.only|Join this channel|login required|sign in|log in", "This needs an account that has access to it.", "cookies"),
-    (r"could not (find|copy).*cookies|cookies database|failed to decrypt", "Could not read the browser's cookies. Close that browser, or pick another.", "cookies"),
-    (r"Unsupported URL", "This link isn't one yt-dlp can download from. Is it the page with the video?", None),
-    (r"Video unavailable|has been removed|does not exist|HTTP Error 404", "The video is gone, or the link is wrong.", None),
-    (r"not available in your country|geo.restrict", "This is blocked in your country.", None),
-    (r"DRM", "This is copy-protected (DRM) and can't be downloaded.", None),
-    (r"is not a valid URL|Incomplete YouTube ID", "The link looks incomplete. Copy it again.", None),
-    (r"Temporary failure|getaddrinfo|resolve host|nodename nor servname|timed out|Connection (refused|reset)", "Could not connect. Check your internet connection.", None),
-    (r"No space left", "The disk is full.", None),
-    (r"Permission denied|Read-only file system", "You can't write to that folder. Choose another.", None),
-    (r"HTTP Error 403|Requested format is not available|Unable to extract|nsig|Signature", "The site may have changed. Updating yt-dlp usually fixes this.", "update"),
-]
-
-
-def diagnose(errors):
-    """Return (explanation, fix) for the first known problem."""
-    text = "\n".join(errors)
-    for pattern, explanation, fix in PROBLEMS:
-        if re.search(pattern, text, re.I):
-            return explanation, fix
-    return "See the error above. Updating yt-dlp fixes many problems.", "update"
-
-
-def explain(errors):
-    explanation, fix = diagnose(errors)
-    print(f"\nWhat went wrong: {explanation}\n")
-    return fix
-
-
-def ask_browser():
-    print(
-        "yt-dlp can use the sign-in from your browser. It reads that browser's cookies\n"
-        "on this computer and sends the site's own cookies back to that site."
-    )
-    choices = [Choice(b.title(), b) for b in BROWSERS if b != "safari" or sys.platform == "darwin"]
-    return select("Which browser are you signed in with?", choices + [Choice("Go back", "")]) or None
-
-
-def update_ytdlp():
-    command = [sys.executable, "-m", "pip", "install", "-U", "yt-dlp[default]"]
-    if sys.prefix == sys.base_prefix and sys.platform != "win32":
-        command[4:4] = ["--user", "--break-system-packages"]
-    if subprocess.run(command).returncode:
-        print("\nThe update failed, see above.\n")
-        return
-    print("\nUpdated. Start ytdlptui again to use the new version.")
-    sys.exit(0)
-
-
-def outdated_warning():
-    """yt-dlp versions are release dates, and old ones stop working."""
-    try:
-        year, month, day = map(int, yt_dlp.version.__version__.split(".")[:3])
-        age = (date.today() - date(year, month, day)).days
-    except ValueError:
-        return None
-    if age > 90:
-        return f"yt-dlp is {age} days old. If downloads fail, type ? and choose update."
-    return None
-
-
-# --- Screens -----------------------------------------------------------------
-
-
-def help_menu(settings):
-    print(HELP)
-    how = select(
-        "Anything else?",
-        [
-            Choice("Back", "back"),
-            Choice("Update yt-dlp", "update"),
-            Choice("Forget my remembered choices", "forget"),
-        ],
-    )
-    if how == "update":
-        update_ytdlp()
-    elif how == "forget":
-        settings.clear()
-        SETTINGS_FILE.unlink(missing_ok=True)
-        print("Forgotten.")
-
-
-def summary(info, opts):
-    what = describe(info)
-    if opts["playlist"]:
-        count = len(opts["items"].split(",")) if opts["items"] else len(info.get("entries") or [])
-        what = f"{info.get('title') or 'Playlist'}  ({count} items)"
-    quality = opts["quality"]
-    if quality is None:
-        quality = ""
-    elif opts["kind"] == "video":
-        quality = "best resolution" if quality == "best" else f"up to {quality}p"
-    else:
-        quality = "best quality" if quality == "0" else f"{quality} kbps"
-
-    lines = [
-        ("What", what),
-        ("As", ", ".join(filter(None, [f"{opts['format']} {opts['kind']}", quality]))),
-    ]
-    if opts["subtitles"]:
-        lines.append(("Subtitles", opts["subtitles"][0]))
-    if opts["clip"]:
-        start, end = opts["clip"]
-        lines.append(("Part", f"{clock(start) or '0:00'} to {clock(end) or 'the end'}"))
-    names = {"cover": "cover art", "sponsors": "remove sponsors"}
-    extras = [text for key, text in names.items() if key in opts["extras"]]
-    if extras:
-        lines.append(("Extras", ", ".join(extras)))
-    lines.append(("Save to", str(opts["folder"])))
-    print()
-    for label, value in lines:
-        print(f"  {label:<10}{value}")
-    print()
-
-
-def run_download(url, info, opts):
-    """Download, offering fixes until it works or the user gives up."""
-    browser = None
-    while True:
-        succeeded, files, errors = download(url, opts, browser)
-        if files:
-            print(f"\nSaved {len(files)} file{'s' * (len(files) != 1)}:")
-            for name in files:
-                print(f"  {name}")
-        if succeeded:
-            print("\nDone.\n")
-            break
-        fix = explain(errors)
-        choices = [Choice("Try again", "retry")]
-        if fix == "cookies":
-            choices.insert(0, Choice("Use my browser's sign-in and try again", "cookies"))
-        if fix == "update":
-            choices.append(Choice("Update yt-dlp", "update"))
-        choices.append(Choice("Give up", "stop"))
-        how = select("What now?", choices)
-        if how == "stop":
-            break
-        if how == "update":
-            update_ytdlp()
-        if how == "cookies":
-            browser = ask_browser() or browser
-
-    if not files and not succeeded:
-        return
-    how = select(
-        "Next",
-        [
-            Choice("Download something else", "again"),
-            Choice("Open the folder", "open"),
-            Choice("Quit", "quit"),
-        ],
-    )
-    if how == "open":
-        # For playlists, open the playlist's own subfolder.
-        open_folder(Path(files[-1]).parent if files else opts["folder"])
-    elif how == "quit":
-        sys.exit(0)
-
-
-def handle(url, settings):
-    """Everything from a URL to a finished download."""
-    one_video = False
-    if is_video_in_playlist(url):
-        one_video = select(
-            "This link is a video inside a playlist. Download",
-            [Choice("Just this video", True), Choice("The playlist", False)],
-        )
-
-    print("Looking it up...")
-    browser = None
-    while True:
-        info, errors = fetch_info(url, one_video, browser)
-        if info:
-            break
-        print("\n".join(errors))
-        if explain(errors) != "cookies":
             return
-        browser = ask_browser()
-        if not browser:
+        if text == "?":
+            self.show_help()
             return
+        self.seen_links.add(text)
+        url = engine.as_url(text)
+        if not url:
+            self.look_up(f"ytsearch15:{text}", False, search=text)
+        elif engine.is_video_in_playlist(url):
+            self.pending_url = url
+            self.answer(url, "scope")
+        else:
+            self.answers["link"] = url
+            self.look_up(url, False)
 
-    if info.get("_type") == "playlist":
-        info["entries"] = list(info.get("entries") or [])
-        if not info["entries"]:
-            print("That playlist is empty.")
-            return
-        print(f"\nPlaylist: {info.get('title') or url}  ({len(info['entries'])} items)\n")
-    else:
-        print(f"\nFound: {describe(info)}\n")
-        if info.get("is_live"):
-            print("This is live right now. The download runs until the stream ends.\n")
+    def step_scope(self):
+        def chosen(one):
+            self.answers["scope"] = "just this video" if one else "the playlist"
+            self.look_up(self.pending_url, one)
 
-    while True:
-        opts = ask_options(info, settings)
-        remember(settings, opts)
-        summary(info, opts)
-        while True:
-            how = select(
-                "Ready?",
-                [
-                    Choice("Start download", "start"),
-                    Choice("Change the settings", "change"),
-                    Choice("Show the yt-dlp command for this", "command"),
-                    Choice("Cancel", "cancel"),
-                ],
+        return Prompt("menu", "This video is in a playlist. Download", chosen,
+                      [("Just this video", True), ("The whole playlist", False)])
+
+    def step_results(self):
+        def chosen(url):
+            self.answers["results"] = next(
+                engine.describe(e).strip() for e in self.results if e["url"] == url
             )
-            if how != "command":
-                break
-            print(f"\n{command_line(url, build_args(opts, browser))}\n")
-        if how == "cancel":
+            self.look_up(url, True)
+
+        return Prompt("menu", "Which one?", chosen,
+                      [(engine.describe(e), e["url"]) for e in self.results])
+
+    def look_up(self, url, one_video, search=None):
+        self.lookups += 1
+        number = self.lookups
+        title = f"Searching for {search}" if search else "Looking it up"
+        self.prompt = Prompt("loading", title)
+        browser = self.browser
+
+        def done(result):
+            if number == self.lookups:
+                self.looked_up(url, one_video, search, *result)
+
+        self.background(lambda: engine.fetch_info(url, one_video, browser), done)
+
+    def looked_up(self, url, one_video, search, info, errors):
+        # Put the previous question back in case we stay on it.
+        self.prompt = getattr(self, f"step_{self.stack[-1]}")()
+        if not info:
+            self.lookup_failed(url, one_video, search, errors)
+        elif search:
+            self.results = [e for e in info.get("entries") or [] if e.get("url")]
+            if not self.results:
+                self.say("Nothing found. Try other words.", "yellow")
+                return
+            self.answers["link"] = f"search: {search}"
+            self.goto("results")
+        else:
+            entries = info.get("entries")
+            if info.get("_type") == "playlist" and not entries:
+                self.say("That playlist is empty.", "yellow")
+                return
+            self.url, self.info, self.items, self.clip = url, info, "", None
+            several = self.is_playlist and len(entries) > 1
+            self.goto("items" if several else "type")
+
+    def lookup_failed(self, url, one_video, search, errors):
+        explanation, fix = engine.diagnose(errors)
+        choices = [("Try again", "retry"), ("Close", "close")]
+        if fix == "cookies":
+            choices.insert(0, ("Use my browser's sign-in and try again", "cookies"))
+        if fix == "update":
+            choices.insert(1, ("Update yt-dlp", "update"))
+
+        def chosen(how):
+            self.popup = None
+            if how == "retry":
+                self.look_up(url, one_video, search)
+            elif how == "update":
+                self.update_ytdlp()
+            elif how == "cookies":
+                self.choose_browser(lambda: self.look_up(url, one_video, search))
+
+        note = "\n".join([explanation, *errors[-2:]])
+        self.popup = Prompt("menu", "Something went wrong", chosen, choices, note=note[:400])
+
+    def step_items(self):
+        entries = self.info["entries"]
+        choices = [(f"{n:>3}. {engine.describe(e)}", n)
+                   for n, e in enumerate(entries, 1) if e]
+
+        def chosen(ticked):
+            every = len(ticked) == len(choices)
+            self.items = "" if every else ",".join(map(str, sorted(ticked)))
+            self.answer(f"{len(ticked)} of {len(choices)}", "type")
+
+        ticked = (
+            {int(n) for n in self.items.split(",")} if self.items
+            else {value for _, value in choices}
+        )
+        return Prompt("checks", "Which items? (all are ticked)", chosen, choices, ticked=ticked)
+
+    def step_type(self):
+        def chosen(kind):
+            self.set_default(kind=kind)
+            self.answer("video" if kind == "video" else "audio only", "format")
+
+        return Prompt("menu", "Type", chosen,
+                      [("Video", "video"), ("Audio only (music, podcasts)", "audio")],
+                      current=self.prefs.get("kind", "video"))
+
+    def step_format(self):
+        kind, fmt = self.kind_and_format()
+        formats = engine.VIDEO_FORMATS if kind == "video" else engine.AUDIO_FORMATS
+
+        def chosen(name):
+            self.set_default(**{f"{kind}_format": name})
+            lossless = kind == "audio" and name in engine.LOSSLESS
+            self.answer(name, "folder" if lossless else "quality")
+
+        return Prompt("menu", "File format", chosen,
+                      [(f"{name:<6}{text}", name) for name, text in formats.items()],
+                      current=fmt)
+
+    def step_quality(self):
+        if self.kind_and_format()[0] == "audio":
+            choices = [("Best (recommended)", "0")]
+            choices += [(f"{k} kbps", k) for k in ("320", "192", "128")]
+
+            def chosen_audio(value):
+                self.set_default(audio_quality=value)
+                self.answer("best" if value == "0" else f"{value} kbps", "folder")
+
+            return Prompt("menu", "Audio quality", chosen_audio, choices,
+                          current=self.prefs.get("audio_quality", "0"))
+
+        heights, offered = self.offered_heights()
+        choices = [("Best available", "best")]
+        for h in offered:
+            size = engine.rough_size(self.video, h) if h in heights else ""
+            label = f"{h}p  {engine.RESOLUTIONS[h]}" + (f", {size}" if size else "")
+            choices.append((label, str(h)))
+        default = self.default_resolution()
+
+        def chosen(value):
+            # Accepting a default lowered to fit this video isn't a new preference.
+            wanted = self.prefs.get("resolution")
+            if not (wanted and default != wanted and value == default):
+                self.set_default(resolution=value)
+            self.picked_quality = value
+            self.answer("best" if value == "best" else f"up to {value}p", "folder")
+
+        return Prompt("menu", "Max resolution", chosen, choices, current=default)
+
+    def step_folder(self):
+        current = Path(self.prefs.get("folder") or engine.DEFAULT_DIR)
+        choices = [(f"Downloads ({engine.DEFAULT_DIR})", "default")]
+        if current != engine.DEFAULT_DIR:
+            choices.insert(0, (f"Same as last time ({current})", "keep"))
+        choices += [("Pick in file explorer...", "pick"), ("Type a path...", "type")]
+
+        def use(folder):
+            self.set_default(folder=str(folder))
+            self.answer(str(folder).replace(str(Path.home()), "~", 1), "confirm")
+
+        def typed(text):
+            if text:
+                self.popup = None
+                use(Path(text).expanduser())
+
+        def chosen(how):
+            if how == "keep":
+                use(current)
+            elif how == "default":
+                use(engine.DEFAULT_DIR)
+            elif how == "type":
+                self.popup = Prompt("text", "Save to", typed, value=str(current))
+            else:
+                start = engine.DEFAULT_DIR if engine.DEFAULT_DIR.is_dir() else Path.home()
+                folder = engine.pick_folder(start)
+                self.win.clear()
+                if folder:
+                    use(folder)
+                else:
+                    self.say("No folder picked.", "yellow")
+
+        return Prompt("menu", "Save to", chosen, choices)
+
+    def step_confirm(self):
+        def chosen(how):
+            if how == "add":
+                self.add_job()
+            elif how == "command":
+                args = engine.build_args(self.draft_options(), self.browser)
+                command = engine.command_line(self.url, args)
+                copied = " (copied to the clipboard)" if engine.copy_text(command) else ""
+                self.popup = Prompt("view", f"Terminal command{copied}",
+                                    options=[(command, None)])
+            else:
+                self.restart()
+
+        return Prompt("menu", "Ready? Check the extra options below.", chosen,
+                      [("Add to download queue", "add"),
+                       ("Show the yt-dlp command", "command"),
+                       ("Start over", "over")])
+
+    def draft_options(self):
+        opts = self.options()
+        if opts["kind"] == "video":
+            opts["quality"] = self.picked_quality
+        return opts
+
+    def add_job(self):
+        opts = self.draft_options()
+        title = self.info.get("title") or self.url
+        items = []
+        if opts["playlist"]:
+            entries = self.info["entries"]
+            numbers = (
+                [int(n) for n in opts["items"].split(",")] if opts["items"]
+                else range(1, len(entries) + 1)
+            )
+            items = [
+                (entries[n - 1] or {}).get("title") or f"Video {n}" for n in numbers
+            ]
+            title = f"{title} ({len(items)} items)"
+        if "archive" in opts["extras"]:
+            engine.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        length = None
+        if self.clip:
+            start, end = self.clip
+            end = end or self.info.get("duration")
+            length = end - start if end else None
+        staging = engine.staging_folder(self.url, opts)
+        self.queue.add(jobs.Job(
+            title, engine.download_command(self.url, opts, self.browser, staging),
+            staging=staging,
+            folder=opts["folder"], url=self.url, opts=opts,
+            browser=self.browser, clip_length=length, items=items,
+        ))
+        self.say(f"Added: {title}", "green")
+        self.restart()
+
+    # --- Extra options -------------------------------------------------------
+
+    def extra_rows(self):
+        subtitles = self.options()["subtitles"]
+        clip = "off"
+        if self.clip:
+            start, end = self.clip
+            clip = f"{engine.clock(start) or '0:00'} to {engine.clock(end) or 'the end'}"
+        def box(key):
+            return "[x] on" if self.is_on(key) else "[ ] off"
+
+        values = [
+            ("subtitles", "Subtitles", subtitles[0] if subtitles else "none"),
+            ("cover", "Cover art", box("cover")),
+            ("sponsors", "Remove sponsors", box("sponsors")),
+            ("clip", "Only a part", clip),
+            ("chapters", "Split by chapter", box("chapters")),
+            ("archive", "Only new videos", box("archive")),
+            ("browser", "Browser sign-in", self.browser.title() if self.browser else "off"),
+        ]
+        result = []
+        for key, label, value in values:
+            reason = self.unavailable(key)
+            if reason:
+                result.append((key, [(f"{label:<17}", "dim"), (reason, "dim")]))
+            else:
+                result.append((key, [(f"{label:<17}", "cyan"), (value, "normal")]))
+        return result
+
+    def edit_extra(self, key):
+        reason = self.unavailable(key)
+        if reason:
+            self.say(f"Not available: {reason}.", "yellow")
+        elif key in TOGGLES:
+            self.set_default(extras=sorted(set(self.prefs.get("extras", [])) ^ {key}))
+        elif key == "subtitles":
+            self.edit_subtitles()
+        elif key == "clip":
+            self.edit_clip()
+        else:
+            self.choose_browser()
+
+    def edit_subtitles(self):
+        choices = [("No subtitles", "none"), *self.subtitle_options()]
+        if self.video is None:
+            choices.append(("Another language...", "other"))
+
+        def typed(code):
+            self.popup = None
+            if code:
+                self.set_default(subtitles=f"{code}.*")
+
+        def chosen(value):
+            self.popup = None
+            if value == "other":
+                self.popup = Prompt("text", "Language code", typed,
+                                    placeholder="es, fr, de, no ...")
+            else:
+                self.set_default(subtitles=value if value == "none" else value[0])
+
+        note = "This video has no subtitles." if self.video and len(choices) == 1 else ""
+        current = self.options()["subtitles"] or "none"
+        self.popup = Prompt("menu", "Subtitles", chosen, choices, current=current, note=note)
+
+    def edit_clip(self):
+        duration = self.video.get("duration")
+
+        def check(text):
+            if not text:
+                return None
+            seconds = engine.parse_time(text)
+            if seconds is None:
+                return "Write it like 90, 1:30 or 1:02:03"
+            if duration and seconds > duration:
+                return f"The video is only {engine.clock(duration)} long"
+            return None
+
+        def got_start(text):
+            start = engine.parse_time(text) or 0
+
+            def check_end(end_text):
+                problem = check(end_text)
+                if not problem and end_text and engine.parse_time(end_text) <= start:
+                    return "The end must be after the start."
+                return problem
+
+            def got_end(end_text):
+                self.popup = None
+                end = engine.parse_time(end_text) if end_text else None
+                if start or end:
+                    self.clip = (start, end)
+
+            self.popup = Prompt("text", "End at", got_end, check=check_end,
+                                placeholder="empty = the end")
+
+        def ask_start():
+            self.popup = Prompt("text", "Start at", got_start, check=check,
+                                placeholder="empty = the beginning")
+
+        def chosen(how):
+            self.popup = None
+            if how == "remove":
+                self.clip = None
+            else:
+                ask_start()
+
+        if self.clip:
+            self.popup = Prompt("menu", "Only a part", chosen,
+                                [("Change the times", "change"),
+                                 ("Download the whole video", "remove")])
+        else:
+            ask_start()
+
+    def choose_browser(self, then=None):
+        def chosen(browser):
+            self.popup = None
+            self.browser = browser or None
+            if then and browser:
+                then()
+
+        choices = [("Don't use it", "")] + [(b.title(), b) for b in engine.browsers()]
+        self.popup = Prompt(
+            "menu", "Which browser are you signed in with?", chosen, choices,
+            current=self.browser or "",
+            note="yt-dlp reads that browser's cookies on this computer and sends the "
+                 "site's own cookies back to that site.",
+        )
+
+    # --- Queue actions -------------------------------------------------------
+
+    def confirm(self, title, yes, then, note=""):
+        def chosen(sure):
+            self.popup = None
+            if sure:
+                then()
+
+        self.popup = Prompt("menu", title, chosen, [("No", False), (yes, True)], note=note)
+
+    def update_ytdlp(self):
+        def add():
+            self.queue.add(jobs.Job("Update yt-dlp", engine.update_command()))
+            self.say("The update is in the queue.", "green")
+
+        self.confirm("Update yt-dlp?", "Yes, update", add,
+                     "It runs in the queue, after the downloads ahead of it.")
+
+    def error_report(self, job):
+        """What went wrong, plain words first and yt-dlp's own message after."""
+
+        def clean(line):
+            # Drop the prefix and yt-dlp's long "how to report a bug" tail.
+            return line.removeprefix("ERROR: ").split("; please report")[0].strip()
+
+        def part(errors):
+            messages = "\n".join(f"  {clean(e)}" for e in dict.fromkeys(errors))
+            return f"{engine.diagnose(errors)[0]}\n\nyt-dlp said:\n{messages}"
+
+        sections = [job.title]
+        for index, errors in sorted(job.item_errors.items()):
+            sections.append(f"✗ {index + 1}. {job.items[index]}\n{part(errors)}")
+        # Errors that don't belong to any one video in a playlist.
+        by_item = {e for errors in job.item_errors.values() for e in errors}
+        other = [e for e in job.errors if e not in by_item]
+        if other:
+            sections.append(part(other))
+        if not job.errors:
+            last = "\n".join(f"  {line}" for line in list(job.log)[-8:])
+            sections.append(f"yt-dlp gave no error message. Its last lines were:\n{last}")
+        return "\n\n".join(sections)
+
+    def show_error(self, job):
+        self.popup = Prompt("view", "What went wrong",
+                            options=[(self.error_report(job), None)])
+
+    def finished_menu(self, job):
+        choices = [("Show the log", "log")] if job.log else []
+        if job.opts:
+            choices.insert(0, ("Open the folder", "open"))
+        if job.files:
+            several = len(job.files) > 1
+            choices.insert(0, ("Open a file..." if several else "Open the file", "file"))
+            choices.insert(1, ("Open with...", "with"))
+        note = ""
+        if job.status != "done":
+            choices.append(("Try again", "retry"))
+            if job.url:
+                choices.append(("Try again with my browser's sign-in", "cookies"))
+                choices.append(("Update yt-dlp", "update"))
+            if job.status == "failed":
+                note = engine.diagnose(job.errors)[0]
+        choices.append(("Remove from the list", "remove"))
+        if job.status == "failed":
+            choices.insert(0, ("See the error", "error"))
+
+        def retry_signed_in():
+            job.browser = self.browser
+            job.command = engine.download_command(job.url, job.opts, self.browser, job.staging)
+            self.queue.retry(job)
+
+        def chosen(how):
+            self.popup = None
+            if how == "error":
+                self.show_error(job)
+            elif how in ("file", "with"):
+                action = self.open_file if how == "file" else self.open_file_with
+                if len(job.files) > 1:
+                    self.pick_file(job, action)
+                else:
+                    action(job.files[0])
+            elif how == "open":
+                folder = Path(job.files[-1]).parent if job.files else job.folder
+                if not engine.open_path(folder):
+                    self.say(f"The files are in {folder}", "yellow")
+            elif how == "log":
+                lines = [*job.log, *(f"Saved: {name}" for name in job.files)]
+                self.popup = Prompt("view", "Log", options=[(l, None) for l in lines])
+            elif how == "retry":
+                self.queue.retry(job)
+            elif how == "cookies":
+                self.choose_browser(retry_signed_in)
+            elif how == "update":
+                self.update_ytdlp()
+            elif how == "remove":
+                self.queue.remove(job)
+
+        self.popup = Prompt("menu", job.title, chosen, choices, note=note)
+
+    def open_file(self, name):
+        """Open a downloaded file in the system's default app."""
+        if not Path(name).exists():
+            self.say("That file has been moved or deleted.", "yellow")
+        elif not engine.open_path(name):
+            self.say(f"Could not open {name}", "yellow")
+
+    def open_file_with(self, name):
+        """Open a downloaded file in an app the user chooses."""
+        if not Path(name).exists():
+            self.say("That file has been moved or deleted.", "yellow")
+        elif sys.platform in ("darwin", "win32"):
+            if not engine.open_with(name):
+                self.say(f"Could not open {name}", "yellow")
+            self.size = None  # Repaint after the system dialog.
+        else:
+            def typed(program):
+                self.popup = None
+                if program and not engine.run_with(program, name):
+                    self.say(f"Could not start {program}", "yellow")
+
+            self.popup = Prompt("text", "Open with which program?", typed,
+                                placeholder="vlc, mpv ...")
+
+    def pick_file(self, job, action):
+        def chosen(name):
+            self.popup = None
+            action(name)
+
+        self.popup = Prompt("menu", "Which file?", chosen,
+                            [(Path(name).name, name) for name in job.files])
+
+    def show_help(self):
+        self.popup = Prompt("view", "Help", options=[(HELP, None)])
+
+    def forget(self):
+        def do():
+            self.prefs.clear()
+            engine.SETTINGS_FILE.unlink(missing_ok=True)
+            self.say("Forgot your defaults.", "cyan")
+
+        self.confirm("Forget your remembered choices?", "Yes, forget them", do)
+
+    def quit(self):
+        busy = self.queue.running() or self.queue.waiting()
+        if not busy:
+            self.quitting = True
             return
-        if how == "start":
-            break
 
-    run_download(url, info, opts)
+        def do():
+            self.quitting = True
+
+        self.confirm("Downloads are not finished. Quit anyway?", "Yes, stop them and quit", do,
+                     "Half-finished files are deleted.")
+
+    # --- Keys ----------------------------------------------------------------
+
+    def handle(self, key):
+        if key in ("ctrl-c", "ctrl-q"):
+            if self.popup and self.popup.title.startswith("Downloads are not"):
+                self.quitting = True  # Pressed twice.
+            else:
+                self.quit()
+            return
+        if self.popup:
+            if key == "esc" or (key == "q" and not self.popup.typing):
+                self.popup = None
+            else:
+                self.popup.key(key)
+            return
+        if key in ("tab", "btab"):
+            self.focus = (self.focus + (1 if key == "tab" else -1)) % 5
+            return
+
+        typing = self.focus == CREATE and self.prompt.typing
+        if not typing:
+            if key in "12345" and len(key) == 1:
+                self.focus = int(key) - 1
+                return
+            actions = {"q": self.quit, "?": self.show_help,
+                       "u": self.update_ytdlp, "r": self.forget}
+            if key in actions:
+                actions[key]()
+                return
+
+        if self.focus == CREATE:
+            if key == "esc":
+                self.back()
+            else:
+                self.prompt.key(key)
+        elif key == "esc":
+            self.focus = CREATE
+        elif self.focus == EXTRAS:
+            rows = self.extra_rows()
+            if key in ("enter", " "):
+                self.edit_extra(rows[self.cursors[EXTRAS]][0])
+            else:
+                self.cursors[EXTRAS] = screen.move(self.cursors[EXTRAS], key, len(rows))
+        elif self.focus == CURRENT:
+            job = self.queue.running()
+            if key == "x" and job:
+                self.confirm("Cancel this download?", "Yes, cancel it", self.queue.cancel,
+                             job.title)
+        elif self.focus == UPNEXT:
+            self.queue_key(key)
+        else:
+            self.finished_key(key)
+
+    def queue_key(self, key):
+        waiting = self.queue.waiting()
+        if not waiting:
+            return
+        cursor = min(self.cursors[UPNEXT], len(waiting) - 1)
+        if key in ("x", "delete"):
+            self.queue.remove(waiting[cursor])
+        elif key in ("J", "K"):
+            step = 1 if key == "J" else -1
+            self.queue.move(waiting[cursor], step)
+            cursor = max(0, min(len(waiting) - 1, cursor + step))
+        else:
+            cursor = screen.move(cursor, key, len(waiting))
+        self.cursors[UPNEXT] = cursor
+
+    def finished_key(self, key):
+        finished = self.queue.finished()
+        if key == "c":
+            self.queue.clear_finished()
+        elif finished:
+            cursor = min(self.cursors[FINISHED], len(finished) - 1)
+            if key == "e" and finished[cursor].status == "failed":
+                self.show_error(finished[cursor])
+            elif key == "enter":
+                self.finished_menu(finished[cursor])
+            self.cursors[FINISHED] = screen.move(cursor, key, len(finished))
+
+    # --- Drawing -------------------------------------------------------------
+
+    def draw(self):
+        win = self.win
+        height, width = win.getmaxyx()
+        if (height, width) != self.size:
+            self.size = (height, width)
+            win.clear()  # Repaint every cell, not just what curses thinks changed.
+        else:
+            win.erase()
+        if height < 22 or width < 72:
+            screen.put(win, 0, 0, "Make the window bigger (at least 72 x 22).", width - 1)
+            screen.put(win, 1, 0, "Ctrl-Q quits.", width - 1)
+            win.refresh()
+            return
+        body = height - 2
+        left, right = width // 2, width - width // 2
+        extras_h = max(8, min(len(self.extra_rows()) + 3, body - 16))
+        create_h = body - extras_h
+        self.draw_create(0, 0, create_h, left)
+        self.draw_extras(create_h, 0, extras_h, left)
+        job = self.queue.running()
+        current_h = 6
+        if job and job.items:  # Room for a line per video.
+            current_h = max(8, min(len(job.items) + 6, body * 2 // 3))
+        queue_h = (body - current_h) // 2
+        self.draw_current(0, left, current_h, right)
+        self.draw_upnext(current_h, left, queue_h, right)
+        self.draw_finished(current_h + queue_h, left, body - current_h - queue_h, right)
+
+        if time.time() < self.message_until:
+            screen.put(win, height - 2, 1, self.message, width - 2, self.message_style)
+        screen.put(win, height - 1, 1, self.hints(), width - 2, "magenta")
+        if self.popup:
+            self.draw_popup(height, width)
+        win.refresh()
+
+    def hints(self):
+        extra = {
+            CREATE: "Esc back",
+            EXTRAS: "Enter change",
+            CURRENT: "x cancel",
+            UPNEXT: "x remove · J/K reorder",
+            FINISHED: "Enter options · e error · c clear",
+        }[self.focus]
+        typing = self.focus == CREATE and self.prompt.typing and not self.popup
+        quit_hint = "Ctrl-Q quit" if typing else "? help · q quit"
+        return f"{extra} · Tab next pane · {quit_hint}"
+
+    def draw_create(self, y, x, h, w):
+        focused = self.focus == CREATE
+        screen.box(self.win, y, x, h, w, "[1] Create download", focused, self.prompt.hint())
+        row, inner = y + 1, w - 4
+        names = {"link": "Source", "scope": "Download", "results": "Video", "items": "Items",
+                 "type": "Type", "format": "Format", "quality": "Quality", "folder": "Save to"}
+        for name in self.stack[:-1]:
+            if name in self.answers:
+                screen.segments(self.win, row, x + 2, [
+                    ("✓ ", "green"), (f"{names[name]:<10}", "cyan"),
+                    (self.answers[name], "normal")], inner)
+                row += 1
+        if self.info and self.stack[-1] not in ("link", "results"):
+            row += 1
+            screen.put(self.win, row, x + 2, self.info.get("title") or self.url, inner, "bold")
+            details = [self.info.get("channel") or self.info.get("uploader"),
+                       engine.clock(self.info.get("duration"))]
+            screen.put(self.win, row + 1, x + 2, " · ".join(d for d in details if d),
+                       inner, "dim")
+            row += 2
+        if row > y + 1:
+            row += 1
+        row = min(row, y + h - 7)  # Always leave room for the question.
+        for line in range(row, y + h - 1):
+            screen.put(self.win, line, x + 1, " " * (w - 2), w - 2)
+        self.prompt.draw(self.win, row, x + 2, y + h - 1 - row, inner,
+                         focused and not self.popup, self.frame)
+
+    def draw_extras(self, y, x, h, w):
+        focused = self.focus == EXTRAS
+        rows = self.extra_rows()
+        hint = "↑↓ for more" if len(rows) > h - 3 else "optional"
+        screen.box(self.win, y, x, h, w, "[2] Extra options", focused, hint)
+        cursor = self.cursors[EXTRAS]
+        screen.rows(self.win, y + 1, x + 2, h - 3, w - 4, [r for _, r in rows], cursor, focused)
+        if focused:
+            screen.put(self.win, y + h - 2, x + 2, EXPLANATIONS[rows[cursor][0]], w - 4, "dim")
+
+    def draw_current(self, y, x, h, w):
+        screen.box(self.win, y, x, h, w, "[3] Downloading", self.focus == CURRENT)
+        job, inner = self.queue.running(), w - 4
+        if not job:
+            screen.put(self.win, y + 1, x + 2, "Nothing is downloading.", inner, "dim")
+            return
+        screen.put(self.win, y + 1, x + 2, job.title, inner, "bold")
+        if job.items:
+            self.draw_playlist(job, y, x, h, inner)
+            return
+        self.draw_bar(y + 2, x + 2, job.percent, inner, done=bool(job.files))
+        screen.put(self.win, y + 3, x + 2, job.detail, inner, "yellow")
+
+    def draw_bar(self, y, x, percent, width, done=False):
+        """Says "done" only when the file is ready, never 100% before that."""
+        size = max(10, width - 8)
+        before, filled, label = 0, 0, ""
+        if done:
+            filled, label = size, " done"
+        elif percent is None:
+            # Unknown progress: a block that moves back and forth.
+            before = abs(self.frame % (2 * (size - 4)) - (size - 4))
+            filled = 4
+        else:
+            shown = min(int(percent), 99)  # Cut off, not rounded up.
+            filled = shown * size // 100
+            label = f" {shown:3d}%"
+        screen.segments(self.win, y, x, [
+            ("█" * before, "track"),
+            ("█" * filled, "fill"),
+            ("█" * (size - before - filled), "track"),
+            (label, "bold"),
+        ], width)
+
+    def draw_playlist(self, job, y, x, h, inner):
+        """A big bar for the whole playlist, then a small one for each video."""
+        self.draw_bar(y + 2, x + 2, job.overall, inner,
+                      done=all(state == "done" for state in job.states))
+        summary = f"{job.states.count('done')} of {len(job.items)} done"
+        if "failed" in job.states:
+            summary += f", {job.states.count('failed')} failed"
+        screen.put(self.win, y + 3, x + 2, f"{summary} · {job.detail}", inner, "yellow")
+
+        size = max(8, inner // 4)
+        name_width = inner - size - 8
+        lines = []
+        for number, (title, state, percent) in enumerate(
+            zip(job.items, job.states, job.percents), 1
+        ):
+            name = screen.fit(f"{number:>3}. {title}", name_width)
+            name += " " * (name_width - sum(map(screen.char_width, name)))
+            done = int(percent / 100 * size)
+            color = {"failed": "red", "waiting": "dim"}.get(state, "green")
+            label = {"done": "done", "failed": "fail", "waiting": ""}.get(
+                state, f"{min(int(percent), 99):3d}%")
+            lines.append([
+                (name + " ", "bold" if state == "active" else "normal"),
+                ("▆" * done, "failed" if state == "failed" else "fill"),
+                ("▆" * (size - done), "failed" if state == "failed" else "track"),
+                (f" {label}", color),
+            ])
+        # Scrolls by itself to keep the current video in view.
+        screen.rows(self.win, y + 4, x + 2, h - 5, inner, lines, job.current or 0)
+
+    def draw_upnext(self, y, x, h, w):
+        focused = self.focus == UPNEXT
+        waiting = self.queue.waiting()
+        screen.box(self.win, y, x, h, w, f"[4] Up next ({len(waiting)})", focused)
+        if not waiting:
+            screen.put(self.win, y + 1, x + 2, "The queue is empty.", w - 4, "dim")
+            return
+        cursor = self.cursors[UPNEXT] = min(self.cursors[UPNEXT], len(waiting) - 1)
+        items = []
+        for number, job in enumerate(waiting, 1):
+            what = f"  [{job.opts['format']}]" if job.opts else ""
+            items.append([(f"{number:>2}. ", "cyan"), (job.title, "normal"), (what, "dim")])
+        screen.rows(self.win, y + 1, x + 2, h - 2, w - 4, items, cursor, focused)
+
+    def draw_finished(self, y, x, h, w):
+        focused = self.focus == FINISHED
+        finished = self.queue.finished()
+        screen.box(self.win, y, x, h, w, f"[5] Finished ({len(finished)})", focused)
+        if not finished:
+            screen.put(self.win, y + 1, x + 2, "Nothing yet.", w - 4, "dim")
+            return
+        cursor = self.cursors[FINISHED] = min(self.cursors[FINISHED], len(finished) - 1)
+        marks = {"done": ("✓ ", "green"), "failed": ("✗ ", "red"),
+                 "cancelled": ("- ", "yellow")}
+        items = []
+        for job in finished:
+            why = f"  {engine.diagnose(job.errors)[0]}" if job.status == "failed" else ""
+            done = "done  " if job.status == "done" else ""
+            items.append([marks[job.status], (done, "green"), (job.title, "normal"), (why, "red")])
+        screen.rows(self.win, y + 1, x + 2, h - 2, w - 4, items, cursor, focused)
+
+    def draw_popup(self, height, width):
+        prompt = self.popup
+        w = min(76, width - 4)
+        note = len(screen.wrap(prompt.note, w - 4)) if prompt.note else 0
+        if prompt.kind == "view":
+            wanted = sum(len(screen.wrap(t, w - 4)) for t, _ in prompt.options) + 3
+        elif prompt.kind == "text":
+            wanted = note + 5
+        else:
+            wanted = len(prompt.options) + note + 3
+        h = min(wanted, height - 2)
+        y, x = (height - h) // 2, (width - w) // 2
+        screen.box(self.win, y, x, h, w, "", True, f"{prompt.hint()} · Esc close")
+        prompt.draw(self.win, y + 1, x + 2, h - 2, w - 4, True, self.frame)
+
+    # --- Main loop -----------------------------------------------------------
+
+    def announce(self):
+        """Say when a download has ended."""
+        for job in self.queue.finished():
+            if not job.reported:
+                job.reported = True
+                if job.status == "done":
+                    self.say(f"Finished: {job.title}", "green")
+                elif job.status == "failed":
+                    self.say(f"Failed: {job.title}. Press 5, then e to see why.", "red", 30)
+
+    def run(self, start):
+        engine.remove_old_partials()
+        if start:
+            self.got_link(start)
+        missing = [name for name in ("ffmpeg", "ffprobe", "deno") if not shutil.which(name)]
+        if missing:
+            self.say(f"Missing: {', '.join(missing)}. See the README.", "red", 30)
+
+        def warned(warning):
+            if warning:
+                self.say(warning, "yellow", 30)
+
+        self.background(engine.outdated_warning, warned)
+        self.win.timeout(100)
+        try:
+            while not self.quitting:
+                while not self.events.empty():
+                    self.events.get()()
+                self.announce()
+                self.draw()
+                key = screen.read_key(self.win)
+                if key:
+                    self.handle(key)
+                self.frame += 1
+        finally:
+            self.queue.shutdown()
 
 
-def ask_target(seen):
-    """Ask for a link or search words. Offers a new link from the clipboard."""
-    link = clipboard_link()
-    if link in seen:
-        link = ""
-    if link:
-        print("Found a link on your clipboard: press Enter to use it, or Ctrl-U to clear.")
-    text = ask(
-        questionary.text("Paste a link or type to search (? = help, empty = quit)", default=link)
-    ).strip()
-    if link:
-        seen.add(link)
-    return text
+def stop(signum, frame):
+    sys.exit(0)  # Lets the queue stop yt-dlp on the way out.
 
 
 def main():
-    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
-        hint = "winget install Gyan.FFmpeg" if sys.platform == "win32" else "brew install ffmpeg"
-        sys.exit(f"ffmpeg is required for conversion. Install it (e.g. {hint}) and reopen the terminal.")
+    if not shutil.which("yt-dlp"):
+        hint = "winget install yt-dlp.yt-dlp" if sys.platform == "win32" else "brew install yt-dlp"
+        sys.exit(f"yt-dlp is not installed. Install it with: {hint}")
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        pass  # The terminal asks for a locale this system lacks. Handled below.
+    # Without a UTF-8 locale, curses garbles every non-ASCII character.
+    if hasattr(locale, "nl_langinfo") and locale.nl_langinfo(locale.CODESET) != "UTF-8":
+        for name in ("en_US.UTF-8", "C.UTF-8"):
+            try:
+                locale.setlocale(locale.LC_CTYPE, name)
+                break
+            except locale.Error:
+                pass
+    os.environ.setdefault("ESCDELAY", "25")
+    for name in ("SIGTERM", "SIGHUP"):  # e.g. the terminal window is closed
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), stop)
 
-    print("\nytdlptui: download video and audio. Type ? for help.\n")
-    if not shutil.which("deno"):
-        print("Deno is not installed, so some YouTube downloads may fail. See the README.\n")
-    warning = outdated_warning()
-    if warning:
-        print(f"{warning}\n")
-
-    settings = load_settings()
-    seen = set()
-    text = " ".join(sys.argv[1:]).strip()
-    while True:
+    def start(win):
+        curses.raw()
         try:
-            if not text:
-                text = ask_target(seen)
-                if not text:
-                    break
-        except (Cancelled, KeyboardInterrupt):
-            break
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        win.keypad(True)
+        screen.init_styles()
+        App(win).run(" ".join(sys.argv[1:]).strip())
 
-        try:
-            if text == "?":
-                help_menu(settings)
-            else:
-                url = as_url(text) or search(text)
-                if url:
-                    handle(url, settings)
-        except (Cancelled, KeyboardInterrupt, yt_dlp.utils.DownloadCancelled):
-            print("\nCancelled. Back to the start.\n")
-        text = ""
-    print("\nBye.")
+    curses.wrapper(start)
 
 
 if __name__ == "__main__":

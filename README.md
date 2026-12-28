@@ -1,91 +1,210 @@
 # ytdlptui
 
-A small terminal UI for [yt-dlp](https://github.com/yt-dlp/yt-dlp). Pick options
-with the arrow keys and press Enter; the default is already highlighted.
+A terminal UI for [yt-dlp](https://github.com/yt-dlp/yt-dlp) for people who don't
+want to learn its options. It asks one question at a time, and downloads in a
+queue while you set up the next one.
 
-Works on macOS, Linux and Windows.
+```
+╭ [1] Create download ──────────╮╭ [3] Downloading ──────────────╮
+│ ✓ Source   https://...        ││ Some video                    │
+│ ✓ Type     video              ││ ██████████░░░░░░░░  55%       │
+│                               ││ video · 4MiB/s · ETA 00:12    │
+│ File format                   │╰───────────────────────────────╯
+│ › mp4   plays on everything   │╭ [4] Up next (2) ──────────────╮
+│   mkv   holds anything        ││  1. Another video  [mp4]      │
+│                               ││  2. A podcast  [mp3]          │
+╰───────────────────────────────╯╰───────────────────────────────╯
+╭ [2] Extra options ────────────╮╭ [5] Finished (1) ─────────────╮
+│ Subtitles        none         ││ ✓ An earlier video            │
+│ Cover art        [ ] off      ││                               │
+╰───────────────────────────────╯╰───────────────────────────────╯
+```
 
-## Requirements
+## Install on macOS
 
-- Python 3.10+
-- ffmpeg, for merging and conversion
-- Deno, needed by yt-dlp for YouTube
+Everything comes from [Homebrew](https://brew.sh). No pip packages are needed.
+In the project folder, run:
 
-macOS:
+    brew bundle
 
-    brew install python ffmpeg deno
+This installs what is listed in the `Brewfile`:
 
-Windows (then open a new terminal so they are found):
+| Package | Why                                                          |
+| ------- | ------------------------------------------------------------ |
+| python  | runs the app (3.10 or newer)                                 |
+| yt-dlp  | does the downloading; includes what it needs for cover art   |
+| ffmpeg  | merges, converts and cuts                                    |
+| deno    | needed by yt-dlp for YouTube                                 |
+
+## Install on Linux
+
+Install Python 3.10+, yt-dlp, ffmpeg and deno with your package manager (or
+Homebrew, as above). Distribution packages of yt-dlp are often old; if downloads
+fail, install a newer one.
+
+Optional: `zenity` or `kdialog` for the folder picker, and `wl-clipboard` or
+`xclip` for the clipboard.
+
+## Install on Windows
 
     winget install Python.Python.3.13
+    winget install yt-dlp.yt-dlp
     winget install Gyan.FFmpeg
     winget install DenoLand.Deno
+    py -m pip install windows-curses
 
-On Linux, use your package manager.
+Windows is the one place pip is needed: its Python lacks `curses`, which draws
+the screen. Open a new terminal afterwards so the programs are found.
 
-## Setup and run
+## Start
 
-macOS and Linux:
+    python3 ytdlptui.py                 # Windows: py ytdlptui.py
+    python3 ytdlptui.py "https://..."   # start with a link
+    python3 ytdlptui.py some words      # start with a search
 
-    python3 -m pip install --user --break-system-packages -r requirements.txt
-    python3 ytdlptui.py
+Keep links in double quotes, because shells treat `?` and `&` specially. The
+window must be at least 72 x 22 characters.
 
-Homebrew and many Linux distributions refuse a plain `pip install`, hence
-`--break-system-packages`. Together with `--user` it installs into your own user
-folder, not over the system's packages.
+On macOS you can also double-click `download-video.command` in Finder. To have it
+on your Desktop, make an alias (right-click, Make Alias) and move that; a copy of
+the file would not work.
 
-Windows (PowerShell or Command Prompt):
+## The screen
 
-    py -m pip install -r requirements.txt
-    py ytdlptui.py
+| Pane              | What it is for                                        |
+| ----------------- | ----------------------------------------------------- |
+| 1 Create download | the step-by-step questions                            |
+| 2 Extra options   | things you may or may not need                        |
+| 3 Downloading     | name and progress of the current download             |
+| 4 Up next         | the queue, in the order it will run                   |
+| 5 Finished        | done (✓), failed (✗) and cancelled (-) downloads      |
 
-On macOS you can also double-click `download-video.command` in Finder. It opens
-Terminal and starts the app. To have it on your Desktop, make an alias
-(right-click, Make Alias) and move that; a copy of the file would not work.
+The focused pane has a green border. `Tab` moves between panes.
 
-You can also pass a link or search words as an argument. Keep a link in double
-quotes, because shells treat `?` and `&` specially. On Windows, use Windows
-Terminal, PowerShell or Command Prompt; the arrow-key menus do not work in Git
-Bash's default window.
+## Creating a download
 
-## Using it
+`Esc` goes back one step.
 
-Paste a link, or type a few words to search YouTube. A link already on your
-clipboard is filled in for you. Then answer the questions, check the summary and
-start. Type `?` for help.
+1. **Source**: paste a link, or type words to search YouTube. A link on your
+   clipboard is filled in; press Enter to use it, or just type over it.
+2. **Which one**: pick a search result. For a link to a video inside a playlist,
+   choose the video or the whole playlist. For a playlist, untick what you don't
+   want.
+3. **Type**: video or audio only.
+4. **File format**
 
-| Question       | Choices                                   | First-run default |
-| -------------- | ----------------------------------------- | ----------------- |
-| Playlist items | all, or tick the ones you want            | all               |
-| Type           | video, audio only                         | video             |
-| Video format   | mp4, mkv, webm, mov                       | mp4               |
-| Max resolution | best, and those the video has up to 2160p | 1080p             |
-| Subtitles      | none, or a language the video has         | none              |
-| Audio format   | mp3, m4a, opus, flac, wav                 | mp3               |
-| Audio quality  | best, 320, 192, 128 kbps                  | best              |
-| Extras         | cover art, remove sponsors, only a part   | none              |
-| Save to        | Downloads, file explorer, typed path      | `~/Downloads`     |
+   | Video | Good for           | Audio | Good for                       |
+   | ----- | ------------------ | ----- | ------------------------------ |
+   | mp4   | almost everything  | mp3   | everything                     |
+   | mkv   | anything, VLC      | m4a   | better sound per MB, Apple     |
+   | webm  | the web            | opus  | best sound per MB              |
+   | mov   | Apple editing apps | flac  | lossless, large files          |
+   |       |                    | wav   | uncompressed, very large files |
 
-Your answers are remembered for next time. Before starting you can change them,
-or show the matching `yt-dlp` command.
+5. **Quality**: the resolutions the video has, up to 2160p, with rough sizes
+   where known. For audio: best, 320, 192 or 128 kbps (skipped for flac and wav).
+6. **Save to**: Downloads, last folder, the system folder picker, or a typed path.
+7. **Add to download queue**. You can also see the matching `yt-dlp` command,
+   which is copied to the clipboard.
 
-"Pick in file explorer" opens the system folder dialog (Finder on macOS). On
-Linux it needs `zenity` or `kdialog`. Reading the clipboard on Linux needs
-`wl-paste` or `xclip`.
+The first time, the highlighted answers are video, mp4, 1080p and `~/Downloads`.
+After that they are whatever you picked last. No question is skipped because of
+what is remembered.
 
-Playlists are saved to a subfolder named after the playlist. Ctrl-C goes back to
-the start, and quits from there.
+## Extra options
 
-If a download fails, the app says why in plain words. For videos that need a
-sign-in, it can use your browser's cookies. It only does so when you choose it.
+Set these before adding the download to the queue.
 
-## Updating
+| Option          | What it does                                  | Notes                       |
+| --------------- | --------------------------------------------- | --------------------------- |
+| Subtitles       | one language, or all uploaded ones, in the video               | video only                  |
+| Cover art       | uses the thumbnail as the file's picture      | not for webm or wav         |
+| Remove sponsors | cuts paid promotions (SponsorBlock)           | YouTube only, not with part |
+| Only a part     | from one time to another, e.g. `1:30`         | single videos, one-off      |
+| Split by chapter| also saves each chapter as its own file       | videos with chapters        |
+| Only new videos | skips videos fetched earlier with this on     | list in `downloaded.txt`    |
+| Browser sign-in | uses your browser's cookies for locked videos | off unless you choose it    |
 
-If YouTube downloads stop working, update yt-dlp: type `?` and choose
-"Update yt-dlp", or run:
+These are remembered, except "Only a part", which applies to the current
+download only, and Browser sign-in, which lasts until you quit.
 
-    python3 -m pip install --user --break-system-packages -U "yt-dlp[default]"  # macOS, Linux
-    py -m pip install -U "yt-dlp[default]"                                      # Windows
+With browser sign-in, yt-dlp reads that browser's cookies on your computer and
+sends the site's own cookies back to that site.
 
-Remembered choices are in `~/.config/ytdlptui/settings.json`
-(`%APPDATA%\ytdlptui` on Windows).
+## The queue
+
+- Downloads run one at a time, in the order shown in **Up next**.
+- Keep creating new ones while one is running.
+- In **Up next**: `J` and `K` move an item later or earlier, `x` removes it.
+- In **Downloading**: `x` cancels the current one, and the next starts.
+- In **Finished**: `Enter` lets you open the file (press Enter twice to play
+  it straight away), open it with an app you choose, open the folder, read the log, retry, retry
+  with browser sign-in, or remove the entry. `c` clears the list.
+- Each video of a playlist is also listed in **Finished** as soon as it is ready,
+  so you can play it while the rest download. The playlist itself is listed too,
+  when it ends.
+- When something fails, select it in **Finished** and press `e` (or Enter, then
+  "See the error"). It explains the problem in plain words and shows yt-dlp's own
+  message, per video for playlists.
+- A playlist is one queue entry. While it runs, **Downloading** shows a big bar
+  for the whole playlist and a bar for each video under it.
+- A video downloads picture and sound separately, so the bar can fill twice.
+- The queue is not saved. Quitting stops the current download and empties it; you
+  are asked first.
+- Closing the app (also by closing the window) deletes half-finished files.
+  Finished videos are never touched. Until then, "Try again" continues a
+  cancelled or failed download where it stopped (not with "Remove sponsors", and
+  a clip starts over). If the app is killed outright, leftovers are removed the
+  next time it starts, once they are a day old.
+
+## Keys
+
+| Key            | Does                        | Key             | Does            |
+| -------------- | --------------------------- | --------------- | --------------- |
+| Tab, Shift-Tab | next / previous pane        | `u`             | update yt-dlp   |
+| `1`-`5`        | jump to a pane              | `r`             | forget defaults |
+| arrows, `j k`  | move                        | `?`             | help            |
+| Enter          | choose                      | `q`             | quit            |
+| Space, `a`     | tick one, tick all          | Ctrl-Q, Ctrl-C  | quit anywhere   |
+| Esc            | back, or close a popup      |                 |                 |
+
+While you are typing, letters and numbers go into the text box, so use Tab, Esc
+and Ctrl-Q there.
+
+## Files
+
+- Playlists are saved to a subfolder named after the playlist.
+- File names are `Title.ext`; playlist items start with their number.
+- Nothing is overwritten or skipped over a name: a taken name becomes
+  `Title (2).ext`. Use "Only new videos" to skip what you already have.
+- While downloading, files sit in `temp/` inside the ytdlptui folder (ignored by
+  git). Each one is moved to your chosen folder as soon as it is completely
+  ready, so playlist episodes appear one by one.
+- Remembered choices are in `~/.config/ytdlptui/settings.json`
+  (`%APPDATA%\ytdlptui` on Windows). Your own yt-dlp config files are ignored.
+
+## Updating and problems
+
+Press `u` to update yt-dlp, or run:
+
+    brew upgrade yt-dlp                 # macOS
+    winget upgrade yt-dlp.yt-dlp        # Windows
+
+When something fails, pane 5 says why in plain words.
+
+| Problem                             | Try                                       |
+| ----------------------------------- | ----------------------------------------- |
+| YouTube suddenly fails              | update yt-dlp                             |
+| age limit, private, "not a bot"     | Browser sign-in                           |
+| "Missing: ffmpeg" or deno           | `brew bundle`, then open a new terminal   |
+| Boxes look broken                   | use a terminal with UTF-8 and a mono font |
+| Folder picker does nothing on Linux | install `zenity` or `kdialog`             |
+
+## Code
+
+| File          | Contents                                       |
+| ------------- | ---------------------------------------------- |
+| `ytdlptui.py` | the screen, the steps and the keys             |
+| `screen.py`   | drawing and input widgets (curses)             |
+| `jobs.py`     | the download queue                             |
+| `engine.py`   | yt-dlp arguments, settings, folders, errors    |
