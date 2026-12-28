@@ -98,5 +98,13 @@ class Staging:
         except OSError:
             pass
 
+    def delete_unfinished(self):
+        """Delete everything except the list of what was delivered already."""
+        for path in self.path.iterdir():
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+            elif path.name != ".done":
+                path.unlink(missing_ok=True)
+
     def delete(self):
         shutil.rmtree(self.path, ignore_errors=True)

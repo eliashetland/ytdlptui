@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import media
+from . import media, space
 from .config import DOWNLOADS_DIR, LOSSLESS, NO_COVER_ART, RESOLUTIONS
 from .timecode import clock
 
@@ -59,13 +59,22 @@ class Draft:
     def title(self):
         return self.info.get("title") or self.url
 
-    def item_titles(self):
-        """Titles of the playlist videos that will be downloaded."""
+    def chosen_items(self):
+        """(number, details) of the playlist videos that will be downloaded."""
         if not self.is_playlist:
             return []
         entries = self.info["entries"]
         numbers = self.items or range(1, len(entries) + 1)
-        return [(entries[n - 1] or {}).get("title") or f"Video {n}" for n in numbers]
+        return [(n, entries[n - 1] or {}) for n in numbers]
+
+    def item_titles(self):
+        return [entry.get("title") or f"Video {n}" for n, entry in self.chosen_items()]
+
+    def expected_sizes(self):
+        """Rough bytes for each video. None where there's nothing to go by."""
+        options = self.options()
+        videos = [entry for _, entry in self.chosen_items()] or [self.info]
+        return [space.expected_size(video, options) for video in videos]
 
     def clip_length(self):
         """Seconds in the chosen part, or None if unknown or not a part."""

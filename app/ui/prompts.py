@@ -35,6 +35,7 @@ class Prompt:
         self.title = title
         self.on_done = on_done
         self.note = note
+        self.note_style = "dim"
 
     def key(self, key):
         pass
@@ -56,7 +57,7 @@ class Prompt:
         y += 1
         if self.note:
             for line in draw.wrap(self.note, w)[: max(0, bottom - y - 2)]:
-                draw.put(win, y, x, line, w, "dim")
+                draw.put(win, y, x, line, w, self.note_style)
                 y += 1
         self.draw_body(win, y, x, bottom - y, w, focused, frame)
 

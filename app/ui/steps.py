@@ -7,7 +7,7 @@ calls pane.answer(what to show, next step).
 from pathlib import Path
 from typing import Callable, NamedTuple
 
-from ..core import media, system
+from ..core import media, space, system
 from ..core.command import shown_command
 from ..core.config import (
     ARCHIVE_FILE, AUDIO_FORMATS, DOWNLOADS_DIR, LOSSLESS, RESOLUTIONS, VIDEO_FORMATS,
@@ -69,13 +69,24 @@ def ask_items(pane):
 # --- How to download it ------------------------------------------------------
 
 
+def usual_choices(draft):
+    options = draft.options()
+    parts = [options.kind, options.format]
+    if options.kind == "video":
+        parts.append("best" if options.quality == "best" else f"{options.quality}p")
+    elif options.quality not in (None, "0"):
+        parts.append(f"{options.quality} kbps")
+    return ", ".join([*parts, options.folder.name or str(options.folder)])
+
+
 def ask_type(pane):
     def chosen(kind):
         pane.app.settings.remember(kind=kind)
         pane.answer("video" if kind == "video" else "audio only", "format")
 
     return Menu("Type", [("Video", "video"), ("Audio only (music, podcasts)", "audio")],
-                chosen, current=pane.draft.kind)
+                chosen, current=pane.draft.kind,
+                note=f"Press d for your usual: {usual_choices(pane.draft)}")
 
 
 def ask_format(pane):
@@ -98,9 +109,9 @@ def _ask_resolution(pane):
     draft, settings = pane.draft, pane.app.settings
     choices = [("Best available", "best")]
     for height in draft.offered_heights():
-        size = media.rough_size(draft.video, height) if draft.video else ""
+        size = media.download_size(draft.video, height) if draft.video else 0
         label = f"{height}p  {RESOLUTIONS[height]}"
-        choices.append((f"{label}, {size}" if size else label, str(height)))
+        choices.append((f"{label}, about {space.human(size)}" if size else label, str(height)))
     default = draft.default_resolution()
 
     def chosen(resolution):
@@ -157,8 +168,32 @@ def ask_folder(pane):
 # --- Done --------------------------------------------------------------------
 
 
+def space_note(pane):
+    """(text, style) about the size and the free space, for the last step."""
+    sizes = pane.draft.expected_sizes()
+    known = [size for size in sizes if size]
+    problem = pane.room.problem(known)
+    if problem:
+        return problem, "red"
+    parts = []
+    if known:
+        about = "About" if len(known) == len(sizes) else "At least"
+        parts.append(f"{about} {space.human(sum(known))}")
+    if pane.room.target.free is not None:
+        parts.append(f"{space.human(pane.room.target.free)} free")
+    return " · ".join(parts), "dim"
+
+
 def ask_confirm(pane):
     app, draft = pane.app, pane.draft
+    pane.room = space.Room(draft.folder)
+
+    def add_if_it_fits():
+        note, style = space_note(pane)
+        if style == "red":
+            app.confirm("Add it anyway?", "Yes, add it", add, note)
+        else:
+            add()
 
     def add():
         if "archive" in draft.options().extras:
@@ -174,7 +209,7 @@ def ask_confirm(pane):
         app.show(Viewer(f"Terminal command{copied}", text))
 
     return Menu("Ready? Check the extra options below.", [
-        ("Add to download queue", add),
+        ("Add to download queue", add_if_it_fits),
         ("Show the yt-dlp command", show_command),
         ("Start over", pane.restart),
     ], lambda act: act())
@@ -196,3 +231,5 @@ STEPS = {
     "folder": Step("Save to", ask_folder),
     "confirm": Step("Ready", ask_confirm),
 }
+# Where "d" can fill in the usual choices.
+USUAL_STEPS = ("items", "type", "format", "quality", "folder")

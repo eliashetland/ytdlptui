@@ -52,7 +52,8 @@ class FinishedPane(ListPane):
         if job.log:
             choices.append(("Show the log", lambda: self.show_log(job)))
         if job.status != "done":
-            choices.append(("Try again", lambda: self.app.queue.retry(job)))
+            choices.append(("Try the missing ones again" if job.partly_done else "Try again",
+                            lambda: self.app.queue.retry(job)))
             if job.url:
                 choices.append(("Try again with my browser's sign-in",
                                 lambda: self.retry_signed_in(job)))
@@ -60,6 +61,8 @@ class FinishedPane(ListPane):
         choices.append(("Remove from the list", lambda: self.app.queue.remove(job)))
 
         note = problems.diagnose(job.errors)[0] if job.status == "failed" else ""
+        if job.partly_done:
+            note = f"{job.playlist.summary()}. The rest: {note}"
         self.app.show(Menu(job.title, choices, lambda act: act(), note=note))
 
     def show_error(self, job):
@@ -109,7 +112,7 @@ class FinishedPane(ListPane):
                                     placeholder="vlc, mpv ..."))
 
     def open_folder(self, job):
-        folder = Path(job.files[-1]).parent if job.files else job.options.folder
+        folder = job.folder()
         if not system.open_path(folder):
             self.app.say(f"The files are in {folder}", "yellow")
 
@@ -124,8 +127,12 @@ class FinishedPane(ListPane):
         self.cursor = min(self.cursor, len(jobs) - 1)
         lines = []
         for job in jobs:
-            line = [*MARKS[job.status], (job.title, "normal")]
-            if job.status == "failed":
+            if job.partly_done:
+                line = [("! ", "yellow"), (f"{job.playlist.summary()}  ", "yellow"),
+                        (job.title, "normal")]
+            else:
+                line = [*MARKS[job.status], (job.title, "normal")]
+            if job.status == "failed" and not job.partly_done:
                 line.append((f"  {problems.diagnose(job.errors)[0]}", "red"))
             lines.append(line)
         self.draw_list(lines)

@@ -236,7 +236,7 @@ class App:
         draw.segments(self.win, 1, 1, [(" █   █  ", "failed"), ("█▄▀ █▄▄ █▀▀", "bold")], width - 2)
 
         waiting, finished = len(self.queue.waiting()), self.queue.finished()
-        failed = sum(job.status == "failed" for job in finished)
+        failed = sum(job.status == "failed" and not job.partly_done for job in finished)
         parts = []
         if self.queue.running():
             parts.append((" ● downloading ", "green"))
@@ -306,15 +306,21 @@ class App:
                         lambda warning: warning and self.say(warning, "yellow", 30))
 
     def announce_finished(self):
-        for job in self.queue.finished():
+        for job in reversed(self.queue.finished()):  # The latest message stays.
             if job.reported:
                 continue
             job.reported = True
             # Playlist videos have no command, and only the playlist notifies.
             if job.command and job.status != "cancelled":
-                outcome = "finished" if job.status == "done" else "failed"
-                system.notify(f"Download {outcome}", job.title, job.result_path())
+                if job.partly_done:
+                    title = f"Playlist finished, {job.playlist.summary()}"
+                else:
+                    title = "Download finished" if job.status == "done" else "Download failed"
+                system.notify(title, job.title, job.result_path())
             if job.status == "done":
                 self.say(f"Finished: {job.title}", "green")
+            elif job.partly_done:
+                self.say(f"{job.playlist.summary()}: {job.title}. Press 5, then e to see "
+                         "what went wrong.", "yellow", 30)
             elif job.status == "failed":
                 self.say(f"Failed: {job.title}. Press 5, then e to see why.", "red", 30)

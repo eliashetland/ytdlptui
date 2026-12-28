@@ -89,7 +89,7 @@ On Linux, file managers differ. If double-clicking does nothing, run
 | 2 Extra options   | things you may or may not need                        |
 | 3 Downloading     | name and progress of the current download             |
 | 4 Up next         | the queue, in the order it will run                   |
-| 5 Finished        | done (✓), failed (✗) and cancelled (-) downloads      |
+| 5 Finished        | done (✓), partly done (!), failed (✗), cancelled (-)  |
 
 The focused pane has a green border. `Tab` moves between panes.
 
@@ -122,6 +122,15 @@ The focused pane has a green border. `Tab` moves between panes.
 The first time, the highlighted answers are video, mp4, 1080p and `~/Downloads`.
 After that they are whatever you picked last. No question is skipped because of
 what is remembered.
+
+**In a hurry?** Press `d` at any question after the first to answer the rest with
+your usual choices. You land on the last step, where you can check everything, and
+`Esc` still goes back one step at a time.
+
+**Size and space:** the last step shows roughly how big the download gets and how
+much space is free. If it may not fit, it says so in red and asks before adding it.
+The size is a guess, rougher for playlists, where it comes from the length of the
+videos. Other downloads in the queue are not counted.
 
 ## Extra options
 
@@ -158,6 +167,8 @@ sends the site's own cookies back to that site.
 - When something fails, select it in **Finished** and press `e` (or Enter, then
   "See the error"). It explains the problem in plain words and shows yt-dlp's own
   message, per video for playlists.
+- If only some videos of a playlist fail, it shows as `! 9 of 10 done` instead of
+  failed. Press Enter on it to try just the missing ones again.
 - A playlist is one queue entry. While it runs, **Downloading** shows a big bar
   for the whole playlist and a bar for each video under it.
 - A video downloads picture and sound separately, so the bar can fill twice.
@@ -179,7 +190,7 @@ sends the site's own cookies back to that site.
 | Enter          | choose                      | `q`             | quit            |
 | Space, `a`     | tick one, tick all          | Ctrl-Q, Ctrl-C  | quit anywhere   |
 | Esc            | back, or close a popup      | `n`             | new download    |
-|                |                             | `p`             | preview picture |
+| `d`            | your usual choices          | `p`             | preview picture |
 
 **Mouse:** click a pane to focus it, click a choice to pick it, and scroll to move
 through a list. A click outside a popup closes it. To select text with the mouse
@@ -190,7 +201,7 @@ item, or of the chosen video, in Quick Look. Close it with Space or Esc.
 
 **Notifications:** you get a desktop notification when a queued download finishes
 or fails (macOS, and Linux with `notify-send`). On macOS, clicking it opens the
-finished file, or the folder for a playlist. The first time, macOS asks whether
+finished file, or the folder for a playlist (also if some of its videos failed). The first time, macOS asks whether
 terminal-notifier may send notifications. To keep them on screen until you close
 them, set its style to Persistent in System Settings > Notifications.
 
@@ -244,6 +255,7 @@ app/
     job.py              one download: reads yt-dlp's output
     download_queue.py   runs the jobs one by one
     staging.py          the temp folders, and moving finished files out
+    space.py            guesses sizes and checks free space
     problems.py         explains errors in plain words
     system.py           clipboard, opening files, notifications
     timecode.py         times such as 1:23

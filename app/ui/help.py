@@ -21,6 +21,7 @@ J / K            move later / earlier (in "Up next")
 Enter            open the file or folder, retry, log (in "Finished")
 e                see why a download failed (in "Finished")
 c                clear the finished list (in "Finished")
+d                use your usual choices for the rest (in "Create download")
 n  new download      p  preview the picture (in "Create download")
 Mouse            click to pick, scroll to move
 u  update yt-dlp     r  forget my defaults     ?  help     q  quit

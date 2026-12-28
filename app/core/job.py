@@ -25,6 +25,13 @@ class PlaylistProgress:
     def current_title(self):
         return None if self.current is None else self.titles[self.current]
 
+    @property
+    def done(self):
+        return self.states.count("done")
+
+    def summary(self):
+        return f"{self.done} of {len(self.titles)} done"
+
     def start(self, index):
         self.finish_current()
         if 0 <= index < len(self.titles):
@@ -120,6 +127,11 @@ class Job:
             PlaylistProgress(self.playlist_titles) if self.playlist_titles else None
         )
 
+    @property
+    def partly_done(self):
+        """Whether this is a playlist that failed for only some of its videos."""
+        return self.status == "failed" and bool(self.playlist) and self.playlist.done > 0
+
     def use_browser(self, browser):
         """Sign in with a browser's cookies from now on."""
         self.browser = browser
@@ -135,9 +147,15 @@ class Job:
 
     def result_path(self):
         """What to open when it's done: the file, or a playlist's folder."""
-        if self.status != "done" or not self.files:
+        if self.status != "done" and not self.partly_done:
             return None
-        return Path(self.files[0]).parent if self.playlist else Path(self.files[0])
+        if self.playlist:
+            return self.folder()
+        return Path(self.files[0]) if self.files else None
+
+    def folder(self):
+        """Where the files are, or would have been."""
+        return Path(self.files[-1]).parent if self.files else self.options.folder
 
     def _deliver(self, name):
         """A video is completely ready: move it and its chapters out now."""
@@ -177,9 +195,11 @@ class Job:
         if succeeded:
             for path in self.staging.leftovers():
                 self.staging.move_out(path)
-        # Running sponsor removal again on a half-processed file would cut twice.
-        if succeeded or "sponsors" in self.options.extras:
+        if succeeded:
             self.staging.delete()
+        elif "sponsors" in self.options.extras:
+            # Running sponsor removal again on a half-processed file would cut twice.
+            self.staging.delete_unfinished()
 
     # --- Reading yt-dlp's output ---------------------------------------------
 

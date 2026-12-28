@@ -43,10 +43,9 @@ class CurrentPane(Pane):
     def draw_playlist(self, job):
         """A bar for the whole playlist, then a smaller one for each video."""
         playlist = job.playlist
-        done, failed = playlist.states.count("done"), playlist.states.count("failed")
-        total = len(playlist.titles)
-        self.draw_bar(playlist.overall, done=done == total)
-        summary = f"{done} of {total} done" + (f", {failed} failed" if failed else "")
+        failed = playlist.states.count("failed")
+        self.draw_bar(playlist.overall, done=playlist.done == len(playlist.titles))
+        summary = playlist.summary() + (f", {failed} failed" if failed else "")
         self.put(2, f"{summary} · {job.detail}", "yellow")
 
         lines = [

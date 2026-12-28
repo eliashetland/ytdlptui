@@ -6,13 +6,12 @@ from ...core.system import show_picture
 from ...core.timecode import clock
 from .. import draw
 from ..prompts import Loading, Menu
-from ..steps import STEPS
+from ..steps import STEPS, USUAL_STEPS, space_note
 from .base import Pane
 
 
 class CreatePane(Pane):
     title = "[1] Create download"
-    hints = (("↑↓", "move"), ("Enter", "choose"), ("Esc", "back"), ("p", "preview"))
 
     def __init__(self, app):
         super().__init__(app)
@@ -24,12 +23,20 @@ class CreatePane(Pane):
     def typing(self):
         return self.prompt.typing
 
+    @property
+    def hints(self):
+        if self.typing:
+            return (("Enter", "choose"), ("Esc", "back"))
+        usual = [("d", "my usual")] if self.can_use_usual() else []
+        return (("↑↓", "move"), ("Enter", "choose"), *usual, ("Esc", "back"), ("p", "preview"))
+
     # --- Moving through the steps --------------------------------------------
 
     def restart(self):
         self.lookups += 1
         self.draft = Draft(self.app.settings)
         self.results = []  # Search results.
+        self.room = None  # Free space for the chosen folder.
         self.pending_url = None  # A video in a playlist, until it's clear which.
         self.steps = []  # Names of the steps so far; the last is the current one.
         self.answers = {}  # Shown answers, by step.
@@ -70,6 +77,19 @@ class CreatePane(Pane):
             self.steps.pop()
         self.answers.pop(self.step, None)
         self.ask()
+
+    def can_use_usual(self):
+        return self.step in USUAL_STEPS and not isinstance(self.prompt, Loading)
+
+    def use_usual(self):
+        """Answer the remaining questions with the defaults, up to the last one."""
+        if self.step == "items":
+            self.prompt.key("enter")  # Keeps what is ticked.
+            if self.step == "items":
+                return  # Nothing was.
+        while self.can_use_usual():
+            self.ask()  # Highlights the default, wherever the cursor was.
+            self.prompt.key("enter")
 
     # --- Looking things up ---------------------------------------------------
 
@@ -172,6 +192,8 @@ class CreatePane(Pane):
             self.back()
         elif key == "p" and not self.typing:
             self.preview()
+        elif key == "d" and self.can_use_usual():
+            self.use_usual()
         else:
             self.prompt.key(key)
 
@@ -185,6 +207,8 @@ class CreatePane(Pane):
     # --- Drawing -------------------------------------------------------------
 
     def draw(self):
+        if self.step == "confirm":  # Extra options can change the size.
+            self.prompt.note, self.prompt.note_style = space_note(self)
         self.draw_frame(hint=self.prompt.hint)
         room = self.h - 2
         row = self.draw_answers()

@@ -49,19 +49,18 @@ def available_heights(info):
     return sorted(heights - {None}, reverse=True)
 
 
-def rough_size(info, height):
-    """Approximate download size for a resolution, or an empty string."""
+def download_size(info, height):
+    """Approximate bytes for a resolution. 0 if the site doesn't say."""
     formats = info.get("formats") or []
     video = max((_size(f) for f in formats if _resolution(f) == height), default=0)
     if not video:
-        return ""
+        return 0
     audio = max(
         (_size(f) for f in formats
          if f.get("vcodec") == "none" and f.get("acodec") != "none"),
         default=0,
     )
-    total = video + audio
-    return f"about {total / 1e9:.1f} GB" if total >= 1e9 else f"about {total / 1e6:.0f} MB"
+    return video + audio
 
 
 # --- Subtitles ---------------------------------------------------------------
