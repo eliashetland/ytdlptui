@@ -48,14 +48,17 @@ Optional: `zenity` or `kdialog` for the folder picker, and `wl-clipboard` or
 
 ## Install on Windows
 
-    winget install Python.Python.3.13
-    winget install yt-dlp.yt-dlp
-    winget install Gyan.FFmpeg
-    winget install DenoLand.Deno
+Double-click `install-windows.bat`. If SmartScreen warns, choose More info, Run
+anyway. Say yes if Windows asks for permission. It is safe to run again.
+
+Or run the same two steps yourself, in the project folder:
+
+    winget import -i winget.json
     py -m pip install windows-curses
 
-Windows is the one place pip is needed: its Python lacks `curses`, which draws
-the screen. Open a new terminal afterwards so the programs are found.
+`winget.json` lists the programs, like the `Brewfile` does on macOS: Python, yt-dlp,
+ffmpeg and deno. Windows is the one place pip is needed: its Python lacks `curses`,
+which draws the screen. Open a new terminal afterwards so the programs are found.
 
 ## Start
 

@@ -14,8 +14,8 @@ from .ui.app import App
 
 def main():
     if not shutil.which("yt-dlp"):
-        hint = "winget install yt-dlp.yt-dlp" if WINDOWS else "brew install yt-dlp"
-        sys.exit(f"yt-dlp is not installed. Install it with: {hint}")
+        hint = "run install-windows.bat" if WINDOWS else "brew install yt-dlp"
+        sys.exit(f"yt-dlp is not installed. To install it: {hint}")
     use_utf8()
     os.environ.setdefault("ESCDELAY", "25")  # React to Esc without a pause.
     for name in ("SIGTERM", "SIGHUP"):  # e.g. the terminal window is closed
