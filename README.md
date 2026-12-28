@@ -177,7 +177,18 @@ sends the site's own cookies back to that site.
 | arrows, `j k`  | move                        | `?`             | help            |
 | Enter          | choose                      | `q`             | quit            |
 | Space, `a`     | tick one, tick all          | Ctrl-Q, Ctrl-C  | quit anywhere   |
-| Esc            | back, or close a popup      |                 |                 |
+| Esc            | back, or close a popup      | `n`             | new download    |
+|                |                             | `p`             | preview picture |
+
+**Mouse:** click a pane to focus it, click a choice to pick it, and scroll to move
+through a list. A click outside a popup closes it. To select text with the mouse
+in macOS Terminal, hold `fn` while dragging.
+
+**Preview:** `p` shows the thumbnail of the highlighted search result or playlist
+item, or of the chosen video, in Quick Look. Close it with Space or Esc.
+
+**Notifications:** you get a desktop notification when a queued download finishes
+or fails (macOS, and Linux with `notify-send`).
 
 While you are typing, letters and numbers go into the text box, so use Tab, Esc
 and Ctrl-Q there.

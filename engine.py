@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
@@ -201,6 +202,63 @@ def clock(seconds):
     return f"{hours}:{minutes:02}:{secs:02}" if hours else f"{minutes}:{secs:02}"
 
 
+def notify(title, text):
+    """Show a desktop notification, where the system makes that easy."""
+    if sys.platform == "darwin":
+        script = """on run argv
+            display notification (item 2 of argv) with title (item 1 of argv)
+        end run"""
+        command = ["osascript", "-e", script, title, text]
+    elif shutil.which("notify-send"):
+        command = ["notify-send", "--", title, text]
+    else:
+        return
+    try:
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def thumbnail_url(entry):
+    """The address of a video's picture, or None."""
+    if entry.get("thumbnail"):
+        return entry["thumbnail"]
+    pictures = [t for t in entry.get("thumbnails") or [] if t.get("url")]
+    return max(pictures, key=lambda t: t.get("width") or 0)["url"] if pictures else None
+
+
+def fetch_thumbnail(address):
+    """Save a picture for previewing. Returns its path, or None."""
+    if urlparse(address).scheme not in ("http", "https"):
+        return None
+    try:
+        with urllib.request.urlopen(address, timeout=20) as response:
+            data = response.read(8_000_000)
+            kind = response.headers.get_content_subtype()
+        suffix = {"jpeg": "jpg", "png": "png", "webp": "webp", "gif": "gif"}.get(kind, "jpg")
+        folder = TEMP_DIR / "preview"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"thumbnail-{hashlib.sha1(address.encode()).hexdigest()[:10]}.{suffix}"
+        path.write_bytes(data)
+    except (OSError, ValueError):
+        return None
+    return path
+
+
+def preview(path):
+    """Show a picture: in Quick Look on macOS, else in the default viewer."""
+    if sys.platform != "darwin":
+        return open_path(path)
+    try:
+        subprocess.Popen(["qlmanage", "-p", str(path)], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        return False
+    return True
+
+
 def describe(entry):
     title = entry.get("title")
     if not title and entry.get("ie_key") == "Youtube":
@@ -237,7 +295,8 @@ def name_entries(info, browser):
         found = list(pool.map(lambda e: fetch_one(e["url"], True, browser)[0], unnamed))
     for entry, video in zip(unnamed, found):
         if video:
-            entry.update(title=video.get("title"), duration=video.get("duration"))
+            entry.update(title=video.get("title"), duration=video.get("duration"),
+                         thumbnail=video.get("thumbnail"))
     series = next((v["series"] for v in found if v and v.get("series")), None)
     title = info.get("title") or ""
     if series and series.lower() not in title.lower():

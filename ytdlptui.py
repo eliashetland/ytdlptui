@@ -40,6 +40,8 @@ J / K            move later / earlier (in "Up next")
 Enter            open the file or folder, retry, log (in "Finished")
 e                see why a download failed (in "Finished")
 c                clear the finished list (in "Finished")
+n  new download      p  preview the picture (in "Create download")
+Mouse            click to pick, scroll to move
 u  update yt-dlp     r  forget my defaults     ?  help     q  quit
 Ctrl-Q or Ctrl-C quits from anywhere, also while typing.
 
@@ -81,6 +83,7 @@ class App:
         self.quitting = False
         self.frame = 0
         self.size = None
+        self.boxes, self.lists, self.popup_box = {}, {}, (0, 0, 0, 0)
         self.restart()
 
     def say(self, text, style="normal", seconds=8):
@@ -242,6 +245,117 @@ class App:
             self.answers["link"] = url
             self.look_up(url, False)
 
+    def columns(self, entry, number=None):
+        title = entry.get("title")
+        if not title and entry.get("ie_key") == "Youtube":
+            title = "(private or unavailable video)"
+        return screen.Columns(
+            engine.clock(entry.get("duration")), title or entry.get("url") or "Untitled",
+            entry.get("channel") or entry.get("uploader") or "", number,
+        )
+
+    # --- Preview -------------------------------------------------------------
+
+    def highlighted_video(self):
+        """The video a preview would show, or None."""
+        prompt, step = self.prompt, self.stack[-1]
+        if prompt.kind == "loading" or step == "link":
+            return None
+        if step == "results":
+            url = prompt.options[prompt.cursor][1]
+            return next((e for e in self.results if e["url"] == url), None)
+        if step == "items":
+            return self.info["entries"][prompt.options[prompt.cursor][1] - 1]
+        return self.info
+
+    def preview(self):
+        video = self.highlighted_video()
+        address = video and engine.thumbnail_url(video)
+        if not address:
+            self.say("There is no picture for this one.", "yellow")
+            return
+
+        def shown(path):
+            if not path or not engine.preview(path):
+                self.say("Could not show the picture.", "yellow")
+
+        self.say("Fetching the picture...", "cyan", 3)
+        self.background(lambda: engine.fetch_thumbnail(address), shown)
+
+    # --- Starting over -------------------------------------------------------
+
+    def new_download(self):
+        def start():
+            self.focus = CREATE
+            self.restart()
+
+        if len(self.stack) > 1:
+            self.confirm("Drop the download you're setting up and start a new one?",
+                         "Yes, start a new one", start)
+        else:
+            start()
+
+    # --- Mouse ---------------------------------------------------------------
+
+    def mouse(self):
+        try:
+            _, mx, my, _, state = curses.getmouse()
+        except curses.error:
+            return
+        down = getattr(curses, "BUTTON5_PRESSED", 0) | curses.REPORT_MOUSE_POSITION | 0x200000
+        if state & curses.BUTTON4_PRESSED:
+            self.scroll("up", my, mx)
+        elif state & down:
+            self.scroll("down", my, mx)
+        elif state & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
+            self.click(my, mx)
+
+    def pane_at(self, my, mx):
+        for pane, (y, x, h, w) in self.boxes.items():
+            if y <= my < y + h and x <= mx < x + w:
+                return pane
+        return None
+
+    def scroll(self, key, my, mx):
+        if self.popup:
+            if not self.popup.typing:
+                self.popup.key(key)
+            return
+        pane = self.pane_at(my, mx)
+        if pane == CREATE:
+            if self.prompt.kind in ("menu", "checks"):
+                self.prompt.key(key)
+        elif pane == EXTRAS:
+            self.cursors[EXTRAS] = screen.move(self.cursors[EXTRAS], key, len(self.extra_rows()))
+        elif pane == UPNEXT:
+            self.queue_key(key)
+        elif pane == FINISHED:
+            self.finished_key(key)
+
+    def click(self, my, mx):
+        if self.popup:
+            y, x, h, w = self.popup_box
+            if y <= my < y + h and x <= mx < x + w:
+                self.popup.click(my, mx)
+            else:
+                self.popup = None
+            return
+        pane = self.pane_at(my, mx)
+        if pane is None:
+            return
+        self.focus = pane
+        if pane == CREATE:
+            self.prompt.click(my, mx)
+        elif pane in self.lists:
+            y, height, top, count = self.lists[pane]
+            index = top + my - y
+            if y <= my < y + height and 0 <= index < count:
+                self.cursors[pane] = index
+                if pane == EXTRAS:
+                    self.edit_extra(self.extra_rows()[index][0])
+                elif pane == FINISHED:
+                    self.finished_key("enter")
+
     def step_scope(self):
         def chosen(one):
             self.answers["scope"] = "just this video" if one else "the playlist"
@@ -258,7 +372,7 @@ class App:
             self.look_up(url, True)
 
         return Prompt("menu", "Which one?", chosen,
-                      [(engine.describe(e), e["url"]) for e in self.results])
+                      [(self.columns(e), e["url"]) for e in self.results])
 
     def look_up(self, url, one_video, search=None):
         self.lookups += 1
@@ -316,8 +430,7 @@ class App:
 
     def step_items(self):
         entries = self.info["entries"]
-        choices = [(f"{n:>3}. {engine.describe(e)}", n)
-                   for n, e in enumerate(entries, 1) if e]
+        choices = [(self.columns(e, n), n) for n, e in enumerate(entries, 1) if e]
 
         def chosen(ticked):
             every = len(ticked) == len(choices)
@@ -758,6 +871,9 @@ class App:
     # --- Keys ----------------------------------------------------------------
 
     def handle(self, key):
+        if key == "mouse":
+            self.mouse()
+            return
         if key in ("ctrl-c", "ctrl-q"):
             if self.popup and self.popup.title.startswith("Downloads are not"):
                 self.quitting = True  # Pressed twice.
@@ -779,7 +895,10 @@ class App:
             if key in "12345" and len(key) == 1:
                 self.focus = int(key) - 1
                 return
-            actions = {"q": self.quit, "?": self.show_help,
+            if key == "p" and self.focus == CREATE:
+                self.preview()
+                return
+            actions = {"q": self.quit, "?": self.show_help, "n": self.new_download,
                        "u": self.update_ytdlp, "r": self.forget}
             if key in actions:
                 actions[key]()
@@ -855,6 +974,8 @@ class App:
         left, right = width // 2, width - width // 2
         extras_h = max(8, min(len(self.extra_rows()) + 3, body - 16))
         create_h = body - extras_h
+        self.lists = {}
+        self.boxes = {CREATE: (3, 0, create_h, left), EXTRAS: (3 + create_h, 0, extras_h, left)}
         self.draw_create(3, 0, create_h, left)
         self.draw_extras(3 + create_h, 0, extras_h, left)
         job = self.queue.running()
@@ -862,6 +983,11 @@ class App:
         if job and job.items:  # Room for a line per video.
             current_h = max(8, min(len(job.items) + 6, body * 2 // 3))
         queue_h = (body - current_h) // 2
+        self.boxes.update({
+            CURRENT: (3, left, current_h, right),
+            UPNEXT: (3 + current_h, left, queue_h, right),
+            FINISHED: (3 + current_h + queue_h, left, body - current_h - queue_h, right),
+        })
         self.draw_current(3, left, current_h, right)
         self.draw_upnext(3 + current_h, left, queue_h, right)
         self.draw_finished(3 + current_h + queue_h, left, body - current_h - queue_h, right)
@@ -878,7 +1004,7 @@ class App:
 
     def hints(self):
         extra = {
-            CREATE: [("↑↓", "move"), ("Enter", "choose"), ("Esc", "back")],
+            CREATE: [("↑↓", "move"), ("Enter", "choose"), ("Esc", "back"), ("p", "preview")],
             EXTRAS: [("↑↓", "move"), ("Enter", "change")],
             CURRENT: [("x", "cancel")],
             UPNEXT: [("x", "remove"), ("J/K", "reorder")],
@@ -886,7 +1012,8 @@ class App:
         }[self.focus]
         typing = self.focus == CREATE and self.prompt.typing and not self.popup
         quit_hint = [("Ctrl-Q", "quit")] if typing else [("?", "help"), ("q", "quit")]
-        return [*extra, ("Tab", "next pane"), *quit_hint]
+        new = [] if typing else [("n", "new")]
+        return [*extra, *new, ("Tab", "next"), *quit_hint]
 
     def draw_header(self, width):
         """A small two-row logo on the left, status on the right."""
@@ -941,7 +1068,9 @@ class App:
         hint = "↑↓ for more" if len(rows) > h - 3 else "optional"
         screen.box(self.win, y, x, h, w, "[2] Extra options", focused, hint)
         cursor = self.cursors[EXTRAS]
-        screen.rows(self.win, y + 1, x + 2, h - 3, w - 4, [r for _, r in rows], cursor, focused)
+        top = screen.rows(self.win, y + 1, x + 2, h - 3, w - 4, [r for _, r in rows],
+                          cursor, focused)
+        self.lists[EXTRAS] = (y + 1, h - 3, top, len(rows))
         if focused:
             screen.put(self.win, y + h - 2, x + 2, EXPLANATIONS[rows[cursor][0]], w - 4, "dim")
 
@@ -1021,7 +1150,8 @@ class App:
         for number, job in enumerate(waiting, 1):
             what = f"  [{job.opts['format']}]" if job.opts else ""
             items.append([(f"{number:>2}. ", "cyan"), (job.title, "normal"), (what, "dim")])
-        screen.rows(self.win, y + 1, x + 2, h - 2, w - 4, items, cursor, focused)
+        top = screen.rows(self.win, y + 1, x + 2, h - 2, w - 4, items, cursor, focused)
+        self.lists[UPNEXT] = (y + 1, h - 2, top, len(items))
 
     def draw_finished(self, y, x, h, w):
         focused = self.focus == FINISHED
@@ -1038,7 +1168,8 @@ class App:
             why = f"  {engine.diagnose(job.errors)[0]}" if job.status == "failed" else ""
             done = "done  " if job.status == "done" else ""
             items.append([marks[job.status], (done, "green"), (job.title, "normal"), (why, "red")])
-        screen.rows(self.win, y + 1, x + 2, h - 2, w - 4, items, cursor, focused)
+        top = screen.rows(self.win, y + 1, x + 2, h - 2, w - 4, items, cursor, focused)
+        self.lists[FINISHED] = (y + 1, h - 2, top, len(items))
 
     def draw_popup(self, height, width):
         prompt = self.popup
@@ -1052,6 +1183,7 @@ class App:
             wanted = len(prompt.options) + note + 3
         h = min(wanted, height - 2)
         y, x = (height - h) // 2, (width - w) // 2
+        self.popup_box = (y, x, h, w)
         screen.box(self.win, y, x, h, w, "", True, f"{prompt.hint()} · Esc close")
         prompt.draw(self.win, y + 1, x + 2, h - 2, w - 4, True, self.frame)
 
@@ -1062,6 +1194,9 @@ class App:
         for job in self.queue.finished():
             if not job.reported:
                 job.reported = True
+                if job.command and job.status in ("done", "failed"):
+                    title = "Download finished" if job.status == "done" else "Download failed"
+                    engine.notify(title, job.title)
                 if job.status == "done":
                     self.say(f"Finished: {job.title}", "green")
                 elif job.status == "failed":
@@ -1093,6 +1228,7 @@ class App:
                 self.frame += 1
         finally:
             self.queue.shutdown()
+            shutil.rmtree(engine.TEMP_DIR / "preview", ignore_errors=True)
 
 
 def stop(signum, frame):
@@ -1128,6 +1264,8 @@ def main():
             pass
         win.keypad(True)
         screen.init_styles()
+        curses.mouseinterval(0)  # Report presses at once.
+        curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
         App(win).run(" ".join(sys.argv[1:]).strip())
 
     curses.wrapper(start)

@@ -127,10 +127,31 @@ def center(win, y, x, w, text, name="dim"):
     put(win, y, x + (w - width_of(shown)) // 2, shown, w, name)
 
 
+class Columns:
+    """A video in a list: length, title and channel, lined up."""
+
+    def __init__(self, length, title, channel="", number=None):
+        self.length, self.title, self.channel = length, title, channel
+        self.number = number
+
+    def parts(self, width):
+        number = "" if self.number is None else f"{self.number:>3}. "
+        channel_width = min(22, width // 4)
+        title_width = max(1, width - len(number) - 9 - channel_width - 2)
+        title = fit(self.title, title_width)
+        title += " " * (title_width - width_of(title))
+        return [(number, "cyan"), (f"{self.length:>7}  ", "cyan"), (title, "normal"),
+                ("  " + fit(self.channel, channel_width), "dim")]
+
+
+def label_parts(label, width):
+    return label.parts(width) if isinstance(label, Columns) else [(label, "normal")]
+
+
 def rows(win, y, x, h, w, items, cursor=None, focused=False):
     """A scrolling list. Each item is a list of (text, style) pieces."""
     if h <= 0:
-        return
+        return 0
     top = 0
     if cursor is not None:
         top = max(0, min(cursor - h // 2, len(items) - h))
@@ -143,6 +164,7 @@ def rows(win, y, x, h, w, items, cursor=None, focused=False):
             put(win, y + line, x, shown + padding, w, "select")
         else:
             segments(win, y + line, x, parts, w)
+    return top
 
 
 # --- Keys --------------------------------------------------------------------
@@ -165,7 +187,7 @@ def read_key(win):
         "KEY_UP": "up", "KEY_DOWN": "down", "KEY_LEFT": "left", "KEY_RIGHT": "right",
         "KEY_HOME": "home", "KEY_END": "end", "KEY_PPAGE": "pgup", "KEY_NPAGE": "pgdn",
         "KEY_ENTER": "enter", "KEY_BTAB": "btab", "KEY_DC": "delete",
-        "KEY_BACKSPACE": "backspace",
+        "KEY_BACKSPACE": "backspace", "KEY_MOUSE": "mouse",
     }
     for attribute, name in codes.items():
         if key == getattr(curses, attribute, None):
@@ -203,6 +225,16 @@ class Prompt:
         self.check = check
         self.placeholder = placeholder
         self.error = ""
+        self.hit = None  # Where the choices were drawn, for mouse clicks.
+
+    def click(self, my, mx):
+        if not self.hit:
+            return
+        y, x, h, w, top = self.hit
+        index = top + my - y
+        if y <= my < y + h and x <= mx < x + w and 0 <= index < len(self.options):
+            self.cursor = index
+            self.key(" " if self.kind == "checks" else "enter")
 
     @property
     def typing(self):
@@ -277,16 +309,19 @@ class Prompt:
                 y += 1
         if self.kind == "menu":
             items = [
-                [("› " if i == self.cursor else "  ", "green"), (label, "normal")]
+                [("› " if i == self.cursor else "  ", "green"), *label_parts(label, w - 2)]
                 for i, (label, _) in enumerate(self.options)
             ]
-            rows(win, y, x, bottom - y, w, items, self.cursor, focused)
+            top = rows(win, y, x, bottom - y, w, items, self.cursor, focused)
+            self.hit = (y, x, bottom - y, w, top)
         elif self.kind == "checks":
             items = [
-                [("● " if value in self.ticked else "○ ", "green" if value in self.ticked else "dim"), (label, "normal")]
+                [("● " if value in self.ticked else "○ ", "green" if value in self.ticked else "dim"),
+                 *label_parts(label, w - 2)]
                 for label, value in self.options
             ]
-            rows(win, y, x, bottom - y - 1, w, items, self.cursor, focused)
+            top = rows(win, y, x, bottom - y - 1, w, items, self.cursor, focused)
+            self.hit = (y, x, bottom - y - 1, w, top)
             put(win, bottom - 1, x, self.error or f"{len(self.ticked)} ticked", w,
                 "red" if self.error else "dim")
         elif self.kind == "text":
