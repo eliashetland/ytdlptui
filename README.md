@@ -65,9 +65,20 @@ the screen. Open a new terminal afterwards so the programs are found.
 Keep links in double quotes, because shells treat `?` and `&` specially. The
 window must be at least 72 x 24 characters.
 
-On macOS you can also double-click `download-video.command` in Finder. To have it
-on your Desktop, make an alias (right-click, Make Alias) and move that; a copy of
-the file would not work.
+## Double-click to start
+
+| System  | File                     | First time                                      |
+| ------- | ------------------------ | ----------------------------------------------- |
+| macOS   | `download-video.command` | nothing to do                                   |
+| Windows | `download-video.bat`     | if SmartScreen warns: More info, Run anyway     |
+| Linux   | `download-video.desktop` | right-click it and choose Allow Launching       |
+
+For a Desktop icon, keep the files in the project folder and make a link there:
+an alias on macOS (right-click, Make Alias), or a shortcut on Windows
+(right-click, Send to, Desktop). A copy of the file would not work.
+
+On Linux, file managers differ. If double-clicking does nothing, run
+`./download-video.command` in a terminal.
 
 ## The screen
 

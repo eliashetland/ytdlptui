@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Download video
+Comment=Start ytdlptui
+Exec=sh -c "exec bash \\"\\$(dirname \\"\\$1\\")/download-video.command\\"" sh %k
+Terminal=true
+Icon=folder-download
+Categories=AudioVideo;Network;
