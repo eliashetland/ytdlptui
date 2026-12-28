@@ -53,7 +53,10 @@ or Command Prompt; the arrow-key menus do not work in Git Bash's default window.
 | Max resolution | best, 2160p, 1440p, 1080p, 720p, 480p | 1080p           |
 | Audio format   | mp3, m4a, opus, flac, wav            | mp3              |
 | Audio quality  | best, 320, 192, 128 kbps             | best             |
-| Save to        | any folder                           | `~/Downloads`    |
+| Save to        | Downloads, file explorer, typed path | `~/Downloads`    |
+
+"Pick in file explorer" opens the system folder dialog (Finder on macOS). On
+Linux it needs `zenity` or `kdialog`. If you cancel it, you are asked again.
 
 Playlists are saved to a subfolder named after the playlist. Ctrl-C quits.
 If YouTube downloads stop working, update yt-dlp:

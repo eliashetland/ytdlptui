@@ -2,6 +2,7 @@
 """A small arrow-key terminal UI for yt-dlp."""
 
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -30,6 +31,68 @@ def ask(question):
 
 def select(message, choices, default):
     return ask(questionary.select(message, choices=choices, default=default))
+
+
+MAC_PICKER = """on run argv
+    activate
+    set startDir to POSIX file (item 1 of argv)
+    POSIX path of (choose folder with prompt "Save downloads to" default location startDir)
+end run"""
+
+# The hidden always-on-top form keeps the dialog from opening behind the terminal.
+WINDOWS_PICKER = """
+Add-Type -AssemblyName System.Windows.Forms
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$owner = New-Object System.Windows.Forms.Form -Property @{TopMost = $true}
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+$dialog.Description = 'Save downloads to'
+if ($dialog.ShowDialog($owner) -eq 'OK') { $dialog.SelectedPath }
+"""
+
+
+def pick_folder(start):
+    """Open the system folder dialog. None if cancelled or there is no dialog."""
+    if sys.platform == "darwin":
+        command = ["osascript", "-e", MAC_PICKER, str(start)]
+    elif sys.platform == "win32":
+        command = ["powershell", "-NoProfile", "-STA", "-Command", WINDOWS_PICKER]
+    elif shutil.which("zenity"):
+        command = ["zenity", "--file-selection", "--directory", f"--filename={start}/"]
+    elif shutil.which("kdialog"):
+        command = ["kdialog", "--getexistingdirectory", str(start)]
+    else:
+        return None
+    try:
+        result = subprocess.run(command, capture_output=True, encoding="utf-8")
+    except OSError:
+        return None
+    chosen = result.stdout.strip()
+    return Path(chosen) if result.returncode == 0 and chosen else None
+
+
+def ask_folder():
+    while True:
+        how = select(
+            "Save to",
+            [
+                Choice(f"Downloads ({DEFAULT_DIR})", "default"),
+                Choice("Pick in file explorer...", "pick"),
+                Choice("Type a path", "type"),
+            ],
+            "default",
+        )
+        if how == "default":
+            return DEFAULT_DIR
+        if how == "type":
+            typed = ask(
+                questionary.path("Path", default=str(DEFAULT_DIR), only_directories=True)
+            )
+            return Path(typed).expanduser()
+        folder = pick_folder(DEFAULT_DIR if DEFAULT_DIR.is_dir() else Path.home())
+        if folder:
+            print(f"Selected {folder}")
+            return folder
+        print("No folder picked.")
 
 
 def default_scope(url):
@@ -71,14 +134,14 @@ def ask_options(url):
                 "0",
             )
 
-    folder = ask(questionary.path("Save to", default=str(DEFAULT_DIR), only_directories=True))
+    folder = ask_folder()
 
     return {
         "scope": scope,
         "kind": kind,
         "format": fmt,
         "quality": quality,
-        "folder": Path(folder).expanduser(),
+        "folder": folder,
     }
 
 
