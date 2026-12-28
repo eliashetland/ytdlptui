@@ -480,7 +480,7 @@ class App:
             start, end = self.clip
             clip = f"{engine.clock(start) or '0:00'} to {engine.clock(end) or 'the end'}"
         def box(key):
-            return "[x] on" if self.is_on(key) else "[ ] off"
+            return "● on" if self.is_on(key) else "○ off"
 
         values = [
             ("subtitles", "Subtitles", subtitles[0] if subtitles else "none"),
@@ -497,7 +497,9 @@ class App:
             if reason:
                 result.append((key, [(f"{label:<17}", "dim"), (reason, "dim")]))
             else:
-                result.append((key, [(f"{label:<17}", "cyan"), (value, "normal")]))
+                shade = ("green" if value.startswith("●")
+                         else "dim" if value in ("○ off", "off", "none") else "bold")
+                result.append((key, [(f"{label:<17}", "cyan"), (value, shade)]))
         return result
 
     def edit_extra(self, key):
@@ -843,44 +845,66 @@ class App:
             win.clear()  # Repaint every cell, not just what curses thinks changed.
         else:
             win.erase()
-        if height < 22 or width < 72:
-            screen.put(win, 0, 0, "Make the window bigger (at least 72 x 22).", width - 1)
+        if height < 24 or width < 72:
+            screen.put(win, 0, 0, "Make the window bigger (at least 72 x 24).", width - 1)
             screen.put(win, 1, 0, "Ctrl-Q quits.", width - 1)
             win.refresh()
             return
-        body = height - 2
+        self.draw_header(width)
+        body = height - 5  # Header, a blank line, messages and keys.
         left, right = width // 2, width - width // 2
         extras_h = max(8, min(len(self.extra_rows()) + 3, body - 16))
         create_h = body - extras_h
-        self.draw_create(0, 0, create_h, left)
-        self.draw_extras(create_h, 0, extras_h, left)
+        self.draw_create(3, 0, create_h, left)
+        self.draw_extras(3 + create_h, 0, extras_h, left)
         job = self.queue.running()
         current_h = 6
         if job and job.items:  # Room for a line per video.
             current_h = max(8, min(len(job.items) + 6, body * 2 // 3))
         queue_h = (body - current_h) // 2
-        self.draw_current(0, left, current_h, right)
-        self.draw_upnext(current_h, left, queue_h, right)
-        self.draw_finished(current_h + queue_h, left, body - current_h - queue_h, right)
+        self.draw_current(3, left, current_h, right)
+        self.draw_upnext(3 + current_h, left, queue_h, right)
+        self.draw_finished(3 + current_h + queue_h, left, body - current_h - queue_h, right)
 
         if time.time() < self.message_until:
             screen.put(win, height - 2, 1, self.message, width - 2, self.message_style)
-        screen.put(win, height - 1, 1, self.hints(), width - 2, "magenta")
+        parts = []
+        for key, label in self.hints():
+            parts += [(f" {key} ", "key"), (f"{label}   ", "dim")]
+        screen.segments(win, height - 1, 0, parts, width - 1)
         if self.popup:
             self.draw_popup(height, width)
         win.refresh()
 
     def hints(self):
         extra = {
-            CREATE: "Esc back",
-            EXTRAS: "Enter change",
-            CURRENT: "x cancel",
-            UPNEXT: "x remove · J/K reorder",
-            FINISHED: "Enter options · e error · c clear",
+            CREATE: [("↑↓", "move"), ("Enter", "choose"), ("Esc", "back")],
+            EXTRAS: [("↑↓", "move"), ("Enter", "change")],
+            CURRENT: [("x", "cancel")],
+            UPNEXT: [("x", "remove"), ("J/K", "reorder")],
+            FINISHED: [("Enter", "options"), ("e", "error"), ("c", "clear")],
         }[self.focus]
         typing = self.focus == CREATE and self.prompt.typing and not self.popup
-        quit_hint = "Ctrl-Q quit" if typing else "? help · q quit"
-        return f"{extra} · Tab next pane · {quit_hint}"
+        quit_hint = [("Ctrl-Q", "quit")] if typing else [("?", "help"), ("q", "quit")]
+        return [*extra, ("Tab", "next pane"), *quit_hint]
+
+    def draw_header(self, width):
+        """A small two-row logo on the left, status on the right."""
+        screen.segments(self.win, 0, 1, [("█▄█ ▀█▀ ", "failed"), ("█▀▄ █   █▀█", "bold")], width - 2)
+        screen.segments(self.win, 1, 1, [(" █   █  ", "failed"), ("█▄▀ █▄▄ █▀▀", "bold")], width - 2)
+
+        running, waiting = self.queue.running(), len(self.queue.waiting())
+        finished = self.queue.finished()
+        failed = sum(job.status == "failed" for job in finished)
+        parts = [(" ● downloading ", "green")] if running else []
+        if waiting:
+            parts.append((f"· {waiting} queued ", "cyan"))
+        if len(finished) > failed:
+            parts.append((f"· {len(finished) - failed} done ", "normal"))
+        if failed:
+            parts.append((f"· {failed} failed ", "red"))
+        size = sum(screen.width_of(text) for text, _ in parts)
+        screen.segments(self.win, 1, width - size - 1, parts, size)
 
     def draw_create(self, y, x, h, w):
         focused = self.focus == CREATE
@@ -902,7 +926,8 @@ class App:
             screen.put(self.win, row + 1, x + 2, " · ".join(d for d in details if d),
                        inner, "dim")
             row += 2
-        if row > y + 1:
+        if y + 1 < row < y + h - 7:
+            screen.put(self.win, row, x + 2, "─" * inner, inner, "frame")
             row += 1
         row = min(row, y + h - 7)  # Always leave room for the question.
         for line in range(row, y + h - 1):
@@ -924,7 +949,7 @@ class App:
         screen.box(self.win, y, x, h, w, "[3] Downloading", self.focus == CURRENT)
         job, inner = self.queue.running(), w - 4
         if not job:
-            screen.put(self.win, y + 1, x + 2, "Nothing is downloading.", inner, "dim")
+            screen.center(self.win, y + h // 2, x + 2, inner, "Nothing is downloading")
             return
         screen.put(self.win, y + 1, x + 2, job.title, inner, "bold")
         if job.items:
@@ -989,7 +1014,7 @@ class App:
         waiting = self.queue.waiting()
         screen.box(self.win, y, x, h, w, f"[4] Up next ({len(waiting)})", focused)
         if not waiting:
-            screen.put(self.win, y + 1, x + 2, "The queue is empty.", w - 4, "dim")
+            screen.center(self.win, y + h // 2, x + 2, w - 4, "Queue is empty")
             return
         cursor = self.cursors[UPNEXT] = min(self.cursors[UPNEXT], len(waiting) - 1)
         items = []
@@ -1003,7 +1028,7 @@ class App:
         finished = self.queue.finished()
         screen.box(self.win, y, x, h, w, f"[5] Finished ({len(finished)})", focused)
         if not finished:
-            screen.put(self.win, y + 1, x + 2, "Nothing yet.", w - 4, "dim")
+            screen.center(self.win, y + h // 2, x + 2, w - 4, "Finished downloads show up here")
             return
         cursor = self.cursors[FINISHED] = min(self.cursors[FINISHED], len(finished) - 1)
         marks = {"done": ("✓ ", "green"), "failed": ("✗ ", "red"),

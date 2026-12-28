@@ -28,7 +28,15 @@ def init_styles():
     # The unfilled part of a progress bar: a dark grey that stands apart from green.
     grey = 238 if curses.COLORS >= 256 else curses.COLOR_WHITE
     curses.init_pair(11, grey, background)
+    # Unfocused frames fade back, so the focused pane stands out.
+    curses.init_pair(12, 244 if curses.COLORS >= 256 else curses.COLOR_WHITE, background)
+    curses.init_pair(13, curses.COLOR_BLACK, curses.COLOR_GREEN)
+    curses.init_pair(14, curses.COLOR_BLACK, curses.COLOR_CYAN)
     STYLES.update(
+        frame=curses.color_pair(12) | (0 if curses.COLORS >= 256 else curses.A_DIM),
+        badge=curses.color_pair(13) | curses.A_BOLD,
+        brand=curses.color_pair(14) | curses.A_BOLD,
+        key=STYLES["cyan"] | curses.A_BOLD,
         track=curses.color_pair(11) | (0 if curses.COLORS >= 256 else curses.A_DIM),
         fill=STYLES["green"] | curses.A_BOLD,
         failed=STYLES["red"] | curses.A_BOLD,
@@ -96,7 +104,7 @@ def segments(win, y, x, parts, width):
 
 
 def box(win, y, x, h, w, title="", focused=False, hint=""):
-    edge = "green" if focused else "normal"
+    edge = "green" if focused else "frame"
     put(win, y, x, "╭" + "─" * (w - 2) + "╮", w, edge)
     for row in range(y + 1, y + h - 1):
         put(win, row, x, "│", 1, edge)
@@ -104,10 +112,19 @@ def box(win, y, x, h, w, title="", focused=False, hint=""):
         put(win, row, x + w - 1, "│", 1, edge)
     put(win, y + h - 1, x, "╰" + "─" * (w - 2) + "╯", w, edge)
     if title:
-        put(win, y, x + 2, f" {title} ", w - 4, "green" if focused else "bold")
+        put(win, y, x + 2, f" {title} ", w - 4, "badge" if focused else "bold")
     if hint:
         shown = fit(f" {hint} ", w - 4)
         put(win, y + h - 1, x + w - 2 - sum(map(char_width, shown)), shown, w - 4, edge)
+
+
+def width_of(text):
+    return sum(map(char_width, text))
+
+
+def center(win, y, x, w, text, name="dim"):
+    shown = fit(text, w)
+    put(win, y, x + (w - width_of(shown)) // 2, shown, w, name)
 
 
 def rows(win, y, x, h, w, items, cursor=None, focused=False):
@@ -266,7 +283,7 @@ class Prompt:
             rows(win, y, x, bottom - y, w, items, self.cursor, focused)
         elif self.kind == "checks":
             items = [
-                [("[x] " if value in self.ticked else "[ ] ", "green"), (label, "normal")]
+                [("● " if value in self.ticked else "○ ", "green" if value in self.ticked else "dim"), (label, "normal")]
                 for label, value in self.options
             ]
             rows(win, y, x, bottom - y - 1, w, items, self.cursor, focused)

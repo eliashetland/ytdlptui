@@ -63,7 +63,7 @@ the screen. Open a new terminal afterwards so the programs are found.
     python3 ytdlptui.py some words      # start with a search
 
 Keep links in double quotes, because shells treat `?` and `&` specially. The
-window must be at least 72 x 22 characters.
+window must be at least 72 x 24 characters.
 
 On macOS you can also double-click `download-video.command` in Finder. To have it
 on your Desktop, make an alias (right-click, Make Alias) and move that; a copy of
