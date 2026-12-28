@@ -27,15 +27,17 @@ On Linux, use your package manager.
 
 macOS and Linux:
 
-    python3 -m venv .venv
-    .venv/bin/pip install -r requirements.txt
-    .venv/bin/python ytdlptui.py
+    python3 -m pip install --user --break-system-packages -r requirements.txt
+    python3 ytdlptui.py
+
+Homebrew and many Linux distributions refuse a plain `pip install`, hence
+`--break-system-packages`. Together with `--user` it installs into your own user
+folder, not over the system's packages.
 
 Windows (PowerShell or Command Prompt):
 
-    py -m venv .venv
-    .venv\Scripts\pip install -r requirements.txt
-    .venv\Scripts\python ytdlptui.py
+    py -m pip install -r requirements.txt
+    py ytdlptui.py
 
 You can also pass the URL as an argument. Keep it in double quotes, because
 shells treat `?` and `&` specially. On Windows, use Windows Terminal, PowerShell
@@ -56,5 +58,5 @@ or Command Prompt; the arrow-key menus do not work in Git Bash's default window.
 Playlists are saved to a subfolder named after the playlist. Ctrl-C quits.
 If YouTube downloads stop working, update yt-dlp:
 
-    .venv/bin/pip install -U "yt-dlp[default]"      # macOS, Linux
-    .venv\Scripts\pip install -U "yt-dlp[default]"  # Windows
+    python3 -m pip install --user --break-system-packages -U "yt-dlp[default]"  # macOS, Linux
+    py -m pip install -U "yt-dlp[default]"                                      # Windows
