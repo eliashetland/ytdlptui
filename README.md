@@ -224,9 +224,34 @@ When something fails, pane 5 says why in plain words.
 
 ## Code
 
-| File          | Contents                                       |
-| ------------- | ---------------------------------------------- |
-| `ytdlptui.py` | the screen, the steps and the keys             |
-| `screen.py`   | drawing and input widgets (curses)             |
-| `jobs.py`     | the download queue                             |
-| `engine.py`   | yt-dlp arguments, settings, folders, errors    |
+`ytdlptui.py` starts the app. The rest is in `app/`, in two parts: `core` does the
+work and knows nothing about the screen, `ui` draws the screen and handles the keys.
+
+```
+app/
+  main.py               starts and stops the screen
+  core/
+    config.py           formats, resolutions, folders
+    settings.py         your remembered choices
+    draft.py            the download being put together, and its options
+    lookup.py           finds out what a link points to
+    media.py            titles, sizes and subtitles from what was found
+    command.py          turns the options into a yt-dlp command
+    job.py              one download: reads yt-dlp's output
+    download_queue.py   runs the jobs one by one
+    staging.py          the temp folders, and moving finished files out
+    problems.py         explains errors in plain words
+    system.py           clipboard, opening files, notifications
+    timecode.py         times such as 1:23
+  ui/
+    app.py              puts the panes together, handles keys and mouse
+    steps.py            the questions in "Create download"
+    panes/              one file for each pane
+    prompts.py          menus, checklists, text fields, popups
+    draw.py             colours, boxes and progress bars
+    keys.py             reads keys and the mouse
+    help.py             the help text
+```
+
+To change a question, look in `steps.py`. To add an extra option, look in `draft.py`
+(the option), `command.py` (what yt-dlp gets) and `panes/extras.py` (the row).
