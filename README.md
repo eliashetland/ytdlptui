@@ -35,6 +35,7 @@ This installs what is listed in the `Brewfile`:
 | yt-dlp  | does the downloading; includes what it needs for cover art   |
 | ffmpeg  | merges, converts and cuts                                    |
 | deno    | needed by yt-dlp for YouTube                                 |
+| terminal-notifier | makes notifications open the file when clicked     |
 
 ## Install on Linux
 
@@ -188,7 +189,10 @@ in macOS Terminal, hold `fn` while dragging.
 item, or of the chosen video, in Quick Look. Close it with Space or Esc.
 
 **Notifications:** you get a desktop notification when a queued download finishes
-or fails (macOS, and Linux with `notify-send`).
+or fails (macOS, and Linux with `notify-send`). On macOS, clicking it opens the
+finished file, or the folder for a playlist. The first time, macOS asks whether
+terminal-notifier may send notifications. To keep them on screen until you close
+them, set its style to Persistent in System Settings > Notifications.
 
 While you are typing, letters and numbers go into the text box, so use Tab, Esc
 and Ctrl-Q there.

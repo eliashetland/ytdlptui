@@ -313,7 +313,7 @@ class App:
             # Playlist videos have no command, and only the playlist notifies.
             if job.command and job.status != "cancelled":
                 outcome = "finished" if job.status == "done" else "failed"
-                system.notify(f"Download {outcome}", job.title)
+                system.notify(f"Download {outcome}", job.title, job.result_path())
             if job.status == "done":
                 self.say(f"Finished: {job.title}", "green")
             elif job.status == "failed":

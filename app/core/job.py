@@ -133,6 +133,12 @@ class Job:
 
     # --- Finished files ------------------------------------------------------
 
+    def result_path(self):
+        """What to open when it's done: the file, or a playlist's folder."""
+        if self.status != "done" or not self.files:
+            return None
+        return Path(self.files[0]).parent if self.playlist else Path(self.files[0])
+
     def _deliver(self, name):
         """A video is completely ready: move it and its chapters out now."""
         if not self.staging:

@@ -162,9 +162,20 @@ MAC_NOTIFICATION = """on run argv
 end run"""
 
 
-def notify(title, text):
-    """Show a desktop notification, where the system makes that easy."""
-    if MAC:
+def notify(title, text, path=None):
+    """Show a desktop notification, where the system makes that easy.
+
+    Clicking it opens path. That needs terminal-notifier: macOS itself has no
+    way to say what a click on a script's notification does.
+    """
+    if MAC and shutil.which("terminal-notifier"):
+        # It misreads values starting with symbols, unless a backslash is in front.
+        title, text = (v if v[:1].isalnum() else f"\\{v}" for v in (title, text))
+        command = ["terminal-notifier", "-title", title, "-message", text]
+        if path:
+            command += ["-open", Path(path).resolve().as_uri()]
+        launch(command)
+    elif MAC:
         launch(["osascript", "-e", MAC_NOTIFICATION, title, text])
     elif shutil.which("notify-send"):
         launch(["notify-send", "--", title, text])
