@@ -1,0 +1,17 @@
+#!/bin/bash
+# Starts ytdlptui. Also used by yt-dlp-tui.desktop.
+
+# Use Homebrew's programs, if it is installed.
+export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
+
+cd "$(dirname "$0")/.." || exit 1
+python3 ytdlptui.py "$@"
+status=$?
+
+# Keep the window open if something went wrong, so the message can be read.
+if [ "$status" -ne 0 ]; then
+    echo
+    echo 'If something is missing, see README.md in the linux folder.'
+    read -r -p "Press Enter to close..."
+fi
+exit "$status"

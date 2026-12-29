@@ -20,47 +20,19 @@ queue while you set up the next one.
 ╰───────────────────────────────╯╰───────────────────────────────╯
 ```
 
-## Install on macOS
+## Install
 
-Everything comes from [Homebrew](https://brew.sh). No pip packages are needed.
-In the project folder, run:
+Double-click the installer once, then start the app with the other file:
 
-    brew bundle
+| System                       | Install                 | Start                      |
+| ---------------------------- | ----------------------- | -------------------------- |
+| [macOS](macos/README.md)     | `macos/install.command` | `macos/yt-dlp-tui.command` |
+| [Windows](windows/README.md) | `windows/install.bat`   | `windows/yt-dlp-tui.bat`   |
+| [Linux](linux/README.md)     | `linux/install.desktop` | `linux/yt-dlp-tui.desktop` |
 
-This installs what is listed in the `Brewfile`:
+Click your system for details, other ways to install, and how to get a Desktop icon.
 
-| Package | Why                                                          |
-| ------- | ------------------------------------------------------------ |
-| python  | runs the app (3.10 or newer)                                 |
-| yt-dlp  | does the downloading; includes what it needs for cover art   |
-| ffmpeg  | merges, converts and cuts                                    |
-| deno    | needed by yt-dlp for YouTube                                 |
-| terminal-notifier | makes notifications open the file when clicked     |
-
-## Install on Linux
-
-Install Python 3.10+, yt-dlp, ffmpeg and deno with your package manager (or
-Homebrew, as above). Distribution packages of yt-dlp are often old; if downloads
-fail, install a newer one.
-
-Optional: `zenity` or `kdialog` for the folder picker, and `wl-clipboard` or
-`xclip` for the clipboard.
-
-## Install on Windows
-
-Double-click `install-windows.bat`. If SmartScreen warns, choose More info, Run
-anyway. Say yes if Windows asks for permission. It is safe to run again.
-
-Or run the same two steps yourself, in the project folder:
-
-    winget import -i winget.json
-    py -m pip install windows-curses
-
-`winget.json` lists the programs, like the `Brewfile` does on macOS: Python, yt-dlp,
-ffmpeg and deno. Windows is the one place pip is needed: its Python lacks `curses`,
-which draws the screen. Open a new terminal afterwards so the programs are found.
-
-## Start
+## Start from a terminal
 
     python3 ytdlptui.py                 # Windows: py ytdlptui.py
     python3 ytdlptui.py "https://..."   # start with a link
@@ -68,21 +40,6 @@ which draws the screen. Open a new terminal afterwards so the programs are found
 
 Keep links in double quotes, because shells treat `?` and `&` specially. The
 window must be at least 72 x 24 characters.
-
-## Double-click to start
-
-| System  | File                     | First time                                      |
-| ------- | ------------------------ | ----------------------------------------------- |
-| macOS   | `download-video.command` | nothing to do                                   |
-| Windows | `download-video.bat`     | if SmartScreen warns: More info, Run anyway     |
-| Linux   | `download-video.desktop` | right-click it and choose Allow Launching       |
-
-For a Desktop icon, keep the files in the project folder and make a link there:
-an alias on macOS (right-click, Make Alias), or a shortcut on Windows
-(right-click, Send to, Desktop). A copy of the file would not work.
-
-On Linux, file managers differ. If double-clicking does nothing, run
-`./download-video.command` in a terminal.
 
 ## The screen
 
@@ -196,17 +153,14 @@ sends the site's own cookies back to that site.
 | `d`            | your usual choices          | `p`             | preview picture |
 
 **Mouse:** click a pane to focus it, click a choice to pick it, and scroll to move
-through a list. A click outside a popup closes it. To select text with the mouse
-in macOS Terminal, hold `fn` while dragging.
+through a list. A click outside a popup closes it.
 
 **Preview:** `p` shows the thumbnail of the highlighted search result or playlist
-item, or of the chosen video, in Quick Look. Close it with Space or Esc.
+item, or of the chosen video, in Quick Look on macOS or your default picture viewer.
 
 **Notifications:** you get a desktop notification when a queued download finishes
-or fails (macOS, and Linux with `notify-send`). On macOS, clicking it opens the
-finished file, or the folder for a playlist (also if some of its videos failed). The first time, macOS asks whether
-terminal-notifier may send notifications. To keep them on screen until you close
-them, set its style to Persistent in System Settings > Notifications.
+or fails (macOS and Linux). On macOS, clicking it opens the finished file, or the
+folder for a playlist.
 
 While you are typing, letters and numbers go into the text box, so use Tab, Esc
 and Ctrl-Q there.
@@ -225,10 +179,7 @@ and Ctrl-Q there.
 
 ## Updating and problems
 
-Press `u` to update yt-dlp, or run:
-
-    brew upgrade yt-dlp                 # macOS
-    winget upgrade yt-dlp.yt-dlp        # Windows
+Press `u` to update yt-dlp.
 
 When something fails, pane 5 says why in plain words.
 
@@ -236,14 +187,16 @@ When something fails, pane 5 says why in plain words.
 | ----------------------------------- | ----------------------------------------- |
 | YouTube suddenly fails              | update yt-dlp                             |
 | age limit, private, "not a bot"     | Browser sign-in                           |
-| "Missing: ffmpeg" or deno           | `brew bundle`, then open a new terminal   |
+| "Missing: ffmpeg" or deno           | install again, then open a new terminal   |
 | Boxes look broken                   | use a terminal with UTF-8 and a mono font |
-| Folder picker does nothing on Linux | install `zenity` or `kdialog`             |
+| Folder picker does nothing on Linux | see the [Linux guide](linux/README.md)    |
 
 ## Code
 
 `ytdlptui.py` starts the app. The rest is in `app/`, in two parts: `core` does the
 work and knows nothing about the screen, `ui` draws the screen and handles the keys.
+What belongs to one system (installing, double-clicking) is in `macos/`, `windows/`
+and `linux/`.
 
 ```
 app/

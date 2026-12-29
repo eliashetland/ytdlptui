@@ -28,5 +28,5 @@ if errorlevel 1 (
 )
 
 echo.
-echo Finished. If nothing above failed, start the app with download-video.bat.
+echo Finished. If nothing above failed, start the app with yt-dlp-tui.bat.
 pause

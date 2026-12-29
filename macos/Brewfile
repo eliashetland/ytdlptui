@@ -2,4 +2,4 @@ brew "python"
 brew "yt-dlp"
 brew "ffmpeg"
 brew "deno"
-brew "terminal-notifier"
+brew "terminal-notifier" if OS.mac?
